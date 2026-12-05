@@ -1,4 +1,5 @@
 """
-INNO-VERIFY 后端应用包（app 子包）
-阶段0.2 —— 脚手架初始化：仅占位，不含业务逻辑
+app 子包 —— INNO-VERIFY 后端业务模块
+
+阶段1 引入：database / models / schemas / crud / routers
 """
