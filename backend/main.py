@@ -12,6 +12,7 @@ INNO-VERIFY 后端入口
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from platform import python_version
 
 from fastapi import FastAPI
 
@@ -46,7 +47,7 @@ def health() -> dict:
         "status": "ok",
         "service": "INNO-VERIFY-backend",
         "version": "0.1.0",
-        "python_version": None,  # 将在后续测试中填充真实值
+        "python_version": python_version(),
         "started_at": _START_TIME.isoformat(),
         "checked_at": now.isoformat(),
         "uptime_seconds": int((now - _START_TIME).total_seconds()),

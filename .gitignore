@@ -25,6 +25,7 @@ node_modules/
 
 # ========= Env / Secrets =========
 .env
+.env.*
 .env.local
 .env.*.local
 *.key
