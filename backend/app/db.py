@@ -8,11 +8,18 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from dotenv import load_dotenv
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 # backend/app/db.py → 向上两级为 backend/
 _BACKEND_DIR = Path(__file__).resolve().parents[1]
+
+# 加载 backend/.env，让本地启动时可以从中读取 DATABASE_URL。
+# override=False：系统环境变量（如 Railway 注入的）优先于 .env 文件。
+# .env 中未设置的键不影响 os.getenv 的后续逻辑。
+load_dotenv(_BACKEND_DIR / ".env", override=False)
+
 _DATA_DIR = _BACKEND_DIR / "data"
 _DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = _DATA_DIR / "inno_verify.db"

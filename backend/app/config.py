@@ -29,8 +29,8 @@ class Settings(BaseSettings):
         description="DeepSeek API 基础地址（官方 OpenAI 兼容端点）。",
     )
     deepseek_model: str = Field(
-        default="deepseek-chat",
-        description="模型名称，如 deepseek-chat / deepseek-reasoner。",
+        default="deepseek-flash",
+        description="模型名称，如 deepseek-flash / deepseek-reasoner。",
     )
     deepseek_timeout: float = Field(
         default=30.0, description="HTTP 请求超时（秒）。"

@@ -106,7 +106,7 @@ class TestConfigLoading:
             deepseek_api_key="",  # 清空 env_file 加载，只看默认值
         )
         assert s.deepseek_base_url == "https://api.deepseek.com"
-        assert s.deepseek_model == "deepseek-chat"
+        assert s.deepseek_model == "deepseek-flash"
         assert s.deepseek_timeout == 30.0
 
     def test_is_configured_false_when_empty(self):
