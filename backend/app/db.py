@@ -17,24 +17,31 @@ _DATA_DIR = _BACKEND_DIR / "data"
 _DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = _DATA_DIR / "inno_verify.db"
 
-SQLALCHEMY_DATABASE_URL = f"sqlite:///{DB_PATH}"
+SQLALCHEMY_DATABASE_URL = os.getenv(
+    "DATABASE_URL",
+    f"sqlite:///{DB_PATH}",
+)
 
-# check_same_thread=False 仅为开发便利，MVP 阶段够用
+_is_sqlite = SQLALCHEMY_DATABASE_URL.startswith("sqlite")
+
+if _is_sqlite:
+    connect_args = {"check_same_thread": False}
+else:
+    connect_args = {}
+
 engine = create_engine(
     SQLALCHEMY_DATABASE_URL,
-    connect_args={"check_same_thread": False},
+    connect_args=connect_args,
     future=True,
 )
 
-# SQLite 默认 foreign_keys=0，必须在**每个新 connection** 上显式开启。
-# 否则 Challenge.project_id → projects.id 的 ON DELETE CASCADE 只有
-# SQLAlchemy ORM relationship 路径能工作，绕过 ORM 的 raw SQL DELETE
-# 会留下孤儿 Challenge 记录。
-@event.listens_for(engine, "connect")
-def _sqlite_enable_foreign_keys(dbapi_connection, connection_record):
-    cursor = dbapi_connection.cursor()
-    cursor.execute("PRAGMA foreign_keys = ON")
-    cursor.close()
+if _is_sqlite:
+    @event.listens_for(engine, "connect")
+    def _sqlite_enable_foreign_keys(dbapi_connection, connection_record):
+        """SQLite 默认 FK 关闭，PG 默认开启，只在 SQLite 上注册此事件。"""
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys = ON")
+        cursor.close()
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine, future=True)
 

@@ -10,6 +10,7 @@ import type {
   EvidenceCreate,
   EvidenceListItem,
   EvidenceResponse,
+  EvidenceStatus,
   EvidenceType,
 } from "../types/project";
 import { api } from "../api/client";
@@ -40,7 +41,7 @@ const STATUS_BADGE: Record<string, string> = {
 };
 
 // 严格匹配后端 EVIDENCE_STATUS_ALLOWED_NEXT
-const STATUS_ALLOWED_NEXT: Record<string, string[]> = {
+const STATUS_ALLOWED_NEXT: Record<string, EvidenceStatus[]> = {
   pending: ["in_progress"],
   in_progress: ["verified", "not_passed"],
   verified: ["in_progress"],
@@ -85,12 +86,13 @@ function buildStats(
       : [];
 
   // 为每条假设 + 整体证据各建一个统计桶
-  const hypothesisBuckets = hypotheses.map((h, i) => ({
-    idx: i,
-    label: `H${i + 1}. ${(h.content ?? "").slice(0, 24)}${
-      (h.content ?? "").length > 24 ? "…" : ""
-    }`,
-  }));
+  const hypothesisBuckets: { idx: number | null; label: string }[] =
+    hypotheses.map((h, i) => ({
+      idx: i,
+      label: `H${i + 1}. ${(h.content ?? "").slice(0, 24)}${
+        (h.content ?? "").length > 24 ? "…" : ""
+      }`,
+    }));
   const buckets = hypothesisBuckets.concat([
     { idx: null, label: "本次 Challenge 整体证据" },
   ]);
@@ -369,7 +371,7 @@ export default function EvidenceSection({ projectId }: Props) {
   }
 
   // ====== 更新状态 ======
-  async function handleChangeStatus(evId: number, newStatus: string) {
+  async function handleChangeStatus(evId: number, newStatus: EvidenceStatus) {
     setUpdatingId(evId);
     setUpdatingNewStatus(newStatus);
     setActionError(null); // 操作开始时清除之前的操作错误
@@ -806,7 +808,7 @@ interface RowProps {
   evidence: EvidenceListItem;
   hypotheses: ChallengeResponse["hypotheses"];
   selectedChallengeId: number | null; // 当前选中 Challenge，用于判断是否能显示真实假设内容
-  onStatusChange: (id: number, newStatus: string) => void;
+  onStatusChange: (id: number, newStatus: EvidenceStatus) => void;
   onDeleteRequest: (id: number) => void;
   updatingId: number | null;
   updatingNewStatus: string;

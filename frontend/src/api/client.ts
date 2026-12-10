@@ -21,11 +21,13 @@ import type {
   ProjectUpdatePayload,
 } from "../types/project";
 
+const API_BASE = import.meta.env.VITE_API_BASE ?? "";
+
 async function _request<T>(
   url: string,
   init: RequestInit,
 ): Promise<T> {
-  const res = await fetch(url, {
+  const res = await fetch(API_BASE + url, {
     ...init,
     headers: {
       "Content-Type": "application/json",

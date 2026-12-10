@@ -8,6 +8,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from .config import settings
 from .routers import ai as ai_router
 from .routers import challenges as challenges_router
 from .routers import evidences as evidences_router
@@ -22,7 +23,7 @@ app = FastAPI(
 # 开发阶段放行前端（默认运行在 Vite 5173）；生产部署后按需收紧
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=settings.cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
