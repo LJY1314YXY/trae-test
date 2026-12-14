@@ -11,7 +11,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from .config import settings
 from .routers import ai as ai_router
 from .routers import challenges as challenges_router
+from .routers import evidence_evaluations as evaluations_router
 from .routers import evidences as evidences_router
+from .routers import hypothesis_assessments as assessments_router
 from .routers import projects as projects_router
 
 app = FastAPI(
@@ -55,3 +57,5 @@ app.include_router(projects_router.router)
 app.include_router(ai_router.router)
 app.include_router(challenges_router.router)
 app.include_router(evidences_router.router)
+app.include_router(evaluations_router.router)
+app.include_router(assessments_router.router)

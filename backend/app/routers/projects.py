@@ -1,8 +1,8 @@
-"""方案资源的 REST 路由。"""
+"""方案资源的 REST 路由（Step 3.2：DELETE 改软删 + POST restore）。"""
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Response, status
+from fastapi import APIRouter, Depends, status
 from sqlalchemy.orm import Session
 
 from .. import crud, schemas
@@ -50,7 +50,23 @@ def update(
     return schemas.ProjectResponse.model_validate(obj)
 
 
-@router.delete("/{project_id}", status_code=status.HTTP_204_NO_CONTENT, summary="删除方案")
-def remove(project_id: int, db: Session = Depends(get_db)) -> Response:
-    crud.delete_project(db, project_id)
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/{project_id}", summary="软删除方案（级联 Challenge + Evidence + Evaluation）")
+def remove(project_id: int, db: Session = Depends(get_db)) -> dict:
+    obj = crud.delete_project_soft(db, project_id)
+    return {
+        "status": "ok",
+        "message": f"方案 #{project_id} 已软删除",
+        "project_id": obj.id,
+        "is_deleted": obj.is_deleted,
+    }
+
+
+@router.post("/{project_id}/restore", summary="恢复方案（级联恢复自身级联删除的 Challenge/Evidence）")
+def restore(project_id: int, db: Session = Depends(get_db)) -> dict:
+    obj = crud.restore_project(db, project_id)
+    return {
+        "status": "ok",
+        "message": f"方案 #{project_id} 已恢复",
+        "project_id": obj.id,
+        "is_deleted": obj.is_deleted,
+    }

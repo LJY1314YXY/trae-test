@@ -66,8 +66,9 @@ def _handle_crud_exc(exc: Exception) -> JSONResponse | None:
     """
     from fastapi import HTTPException
     if isinstance(exc, HTTPException):
+        code_map = {404: "not_found", 422: "validation_error", 400: "bad_request"}
         return _err_json(
-            code="validation_error" if exc.status_code == 422 else "bad_request",
+            code=code_map.get(exc.status_code, "bad_request"),
             message=str(exc.detail),
             http_status=exc.status_code,
         )
@@ -151,11 +152,6 @@ def read_evidence(
     )
 
 
-# =====================================================================
-# 4. PATCH /api/evidences/{evidence_id} — 更新
-# =====================================================================
-
-
 @router_global.patch(
     "/{evidence_id}",
     response_model=schemas.EvidenceResponse,
@@ -186,21 +182,48 @@ def update_evidence(
 
 @router_global.delete(
     "/{evidence_id}",
-    summary="删除某条证据",
+    summary="软删除某条证据（级联 Evaluation withdrawn）",
 )
 def delete_evidence(
     evidence_id: int,
     db: Session = Depends(get_db),
 ) -> JSONResponse:
-    obj = crud.get_evidence_by_id(db, evidence_id)
-    if obj is None:
-        return _err_json(
-            "not_found", f"证据 #{evidence_id} 不存在", http_status=404
-        )
-    crud.delete_evidence(db, evidence_id)
+    try:
+        obj = crud.delete_evidence_soft(db, evidence_id)
+    except Exception as exc:
+        err = _handle_crud_exc(exc)
+        if err is not None:
+            return err
+        raise
     return JSONResponse(
         status_code=status.HTTP_200_OK,
-        content={"status": "ok", "message": f"证据 #{evidence_id} 已删除"},
+        content={"status": "ok", "message": f"证据 #{evidence_id} 已软删除"},
+    )
+
+
+@router_global.post(
+    "/{evidence_id}/restore",
+    summary="恢复某条软删除的证据（需父级 Challenge/Project 均已恢复）",
+)
+def restore_evidence(
+    evidence_id: int,
+    db: Session = Depends(get_db),
+) -> JSONResponse:
+    try:
+        obj = crud.restore_evidence(db, evidence_id)
+    except Exception as exc:
+        err = _handle_crud_exc(exc)
+        if err is not None:
+            return err
+        raise
+    return JSONResponse(
+        status_code=status.HTTP_200_OK,
+        content={
+            "status": "ok",
+            "message": f"证据 #{evidence_id} 已恢复",
+            "evidence_id": obj.id,
+            "is_deleted": obj.is_deleted,
+        },
     )
 
 

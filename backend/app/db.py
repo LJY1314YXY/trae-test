@@ -48,6 +48,7 @@ if _is_sqlite:
         """SQLite 默认 FK 关闭，PG 默认开启，只在 SQLite 上注册此事件。"""
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys = ON")
+        cursor.execute("PRAGMA busy_timeout = 5000")  # 等锁 5s 再报 locked
         cursor.close()
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine, future=True)
