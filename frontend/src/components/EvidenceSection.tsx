@@ -12,8 +12,12 @@ import type {
   EvidenceResponse,
   EvidenceStatus,
   EvidenceType,
+  HypothesisLifecycleHistoryItem,
 } from "../types/project";
 import { api } from "../api/client";
+import EvaluationPanel from "./EvaluationPanel";
+import EvaluationSummaryPanel from "./EvaluationSummaryPanel";
+import ChallengeAIDiagnosis from "./ChallengeAIDiagnosis";
 
 // ---------- 常量 ----------
 
@@ -86,13 +90,17 @@ function buildStats(
       : [];
 
   // 为每条假设 + 整体证据各建一个统计桶
+  // S2：跳过已撤回的 Hypothesis（产品规则 — 正式汇总排除 withdrawn）
   const hypothesisBuckets: { idx: number | null; label: string }[] =
-    hypotheses.map((h, i) => ({
-      idx: i,
-      label: `H${i + 1}. ${(h.content ?? "").slice(0, 24)}${
-        (h.content ?? "").length > 24 ? "…" : ""
-      }`,
-    }));
+    hypotheses
+      .map((h, i) => ({ h, i }))
+      .filter(({ h }) => h.status !== "withdrawn")
+      .map(({ h, i }) => ({
+        idx: i,
+        label: `H${i + 1}. ${(h.content ?? "").slice(0, 24)}${
+          (h.content ?? "").length > 24 ? "…" : ""
+        }`,
+      }));
   const buckets = hypothesisBuckets.concat([
     { idx: null, label: "本次 Challenge 整体证据" },
   ]);
@@ -126,15 +134,25 @@ function buildStats(
 
 interface Props {
   projectId: number;
+  /** Phase A: 父组件统一持有。受控 Challenge 选择。 */
+  selectedChallengeId: number | null;
+  /** Phase A: Challenge 切换回调，通知父组件更新。 */
+  onChallengeChange: (id: number | null) => void;
+  /** 证据创建/更新/删除成功后回调父组件刷新。可选。 */
+  onEvidencesChanged?: () => void;
 }
 
-export default function EvidenceSection({ projectId }: Props) {
+export default function EvidenceSection({
+  projectId,
+  selectedChallengeId,
+  onChallengeChange,
+  onEvidencesChanged,
+}: Props) {
   // —— Challenge 列表（用于表单下拉选）
   const [challenges, setChallenges] = useState<ChallengeListItem[]>([]);
   const [challengesLoading, setChallengesLoading] = useState(false);
 
-  // —— 当前选中的 Challenge（表单里选了哪个，就加载它的 hypotheses）
-  const [selectedChallengeId, setSelectedChallengeId] = useState<number | "">("");
+  // —— 当前选中的 Challenge（Phase A：由父组件通过 props 传入，不再自管 useState）
   const [selectedChallengeDetail, setSelectedChallengeDetail] =
     useState<ChallengeResponse | null>(null);
   const [challengeDetailLoading, setChallengeDetailLoading] = useState(false);
@@ -145,6 +163,85 @@ export default function EvidenceSection({ projectId }: Props) {
   const _activeDetailReqId = useRef(0);
   // —— 重试按钮专用：相同 ChallengeId 下想重新拉数据时，用 retryTick 强制 effect 重跑
   const [detailRetryTick, setDetailRetryTick] = useState(0);
+
+  // —— S3 Phase A：正式评价汇总刷新触发器（仅 Hypothesis 生命周期变化 increment）
+  const [summaryRefreshTick, setSummaryRefreshTick] = useState(0);
+
+  // —— S3 Phase B：AI 辅助诊断 stale 触发（Evidence + Hypothesis 任一变化都 increment）
+  // 独立 tick，确保 Phase B stale 行为不影响 Phase A
+  const [aiDiagnosisRefreshTick, setAiDiagnosisRefreshTick] = useState(0);
+
+  // —— S2：Hypothesis 生命周期管理 state
+  const [withdrawLoadingIdx, setWithdrawLoadingIdx] = useState<number | null>(null);
+  const [withdrawError, setWithdrawError] = useState<string | null>(null);
+  const [lifecycleHistory, setLifecycleHistory] = useState<
+    HypothesisLifecycleHistoryItem[]
+  >([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [showHistoryPanel, setShowHistoryPanel] = useState(false);
+
+  // —— S2 action：撤回假设
+  async function handleWithdraw(idx: number, reason: string | null) {
+    if (selectedChallengeId === null) return;
+    setWithdrawLoadingIdx(idx);
+    setWithdrawError(null);
+    try {
+      const updated = await api.withdrawHypothesis(
+        Number(selectedChallengeId), idx, reason,
+      );
+      setSelectedChallengeDetail(updated);
+      setSummaryRefreshTick((v) => v + 1);
+      setAiDiagnosisRefreshTick((v) => v + 1);
+      // 成功后刷新 History（如果面板已开）
+      if (showHistoryPanel) {
+        await loadHistory(Number(selectedChallengeId));
+      }
+    } catch (err) {
+      const e = err as { message?: string };
+      setWithdrawError(e.message || "撤回失败");
+    } finally {
+      setWithdrawLoadingIdx(null);
+    }
+  }
+
+  // —— S2 action：重新激活
+  async function handleReactivate(idx: number) {
+    if (selectedChallengeId === null) return;
+    setWithdrawLoadingIdx(idx);
+    setWithdrawError(null);
+    try {
+      const updated = await api.reactivateHypothesis(
+        Number(selectedChallengeId), idx,
+      );
+      setSelectedChallengeDetail(updated);
+      setSummaryRefreshTick((v) => v + 1);
+      setAiDiagnosisRefreshTick((v) => v + 1);
+      if (showHistoryPanel) {
+        await loadHistory(Number(selectedChallengeId));
+      }
+    } catch (err) {
+      const e = err as { message?: string };
+      setWithdrawError(e.message || "重新激活失败");
+    } finally {
+      setWithdrawLoadingIdx(null);
+    }
+  }
+
+  // —— S2 action：加载 Hypothesis 生命周期 History
+  async function loadHistory(challengeId: number) {
+    setHistoryLoading(true);
+    try {
+      const items = await api.getHypothesisLifecycleHistory(challengeId);
+      setLifecycleHistory(items);
+    } catch {
+      setLifecycleHistory([]);
+    } finally {
+      setHistoryLoading(false);
+    }
+  }
+  // —— S1：Evaluation Modal 管理
+  const [evaluationModalEvidence, setEvaluationModalEvidence] =
+    useState<EvidenceListItem | null>(null);
 
   // —— 证据列表
   const [evidences, setEvidences] = useState<EvidenceListItem[]>([]);
@@ -186,6 +283,12 @@ export default function EvidenceSection({ projectId }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId]);
 
+  // ====== Challenge 切换时重置表单 hypothesis_idx ======
+  // 原逻辑在已移除的内部 Challenge select onChange 里，现在由父组件切换触发
+  useEffect(() => {
+    setForm((f) => ({ ...f, hypothesis_idx: null }));
+  }, [selectedChallengeId]);
+
   // ====== 选中 Challenge 后加载详情（用于渲染 H1/H2 假设 + 汇总）======
   //
   // 竞态保护：
@@ -197,7 +300,7 @@ export default function EvidenceSection({ projectId }: Props) {
   //   - detailRetryTick 加到依赖里
   //   - 用户点重试按钮时 setDetailRetryTick(v => v + 1) → effect 重新跑
   useEffect(() => {
-    if (selectedChallengeId === "" || selectedChallengeId === null) {
+    if (selectedChallengeId === null) {
       // 使所有此前发出的 Challenge 详情请求立即失效：
       // counter 自增后，旧请求的 myReqId 永远追不上。
       _activeDetailReqId.current++;
@@ -255,7 +358,6 @@ export default function EvidenceSection({ projectId }: Props) {
   const stats = useMemo(() => {
     // 还没选 Challenge / 正在加载 / 加载失败 → 不计算，避免显示上一个 Challenge 的统计
     if (
-      selectedChallengeId === "" ||
       selectedChallengeId === null ||
       challengeDetailLoading ||
       challengeDetailError
@@ -354,6 +456,8 @@ export default function EvidenceSection({ projectId }: Props) {
         },
         ...prev,
       ]);
+      onEvidencesChanged?.();
+      setAiDiagnosisRefreshTick((v) => v + 1);
       // 重置表单（保留当前 Challenge 选择，方便连续登记）
       setForm((f) => ({
         ...f,
@@ -384,6 +488,8 @@ export default function EvidenceSection({ projectId }: Props) {
         ),
       );
       setActionError(null); // 新操作成功，清除残留（上一轮 catch 可能还没 set）
+      onEvidencesChanged?.();
+      setAiDiagnosisRefreshTick((v) => v + 1);
     } catch (err) {
       const e = err as { message?: string };
       setActionError(`状态更新失败：${e.message || "请稍后重试"}`);
@@ -403,6 +509,8 @@ export default function EvidenceSection({ projectId }: Props) {
       setEvidences((prev) => prev.filter((e) => e.id !== deletingId));
       setDeletingId(null);
       setActionError(null); // 新操作成功，清除残留
+      onEvidencesChanged?.();
+      setAiDiagnosisRefreshTick((v) => v + 1);
     } catch (err) {
       const e = err as { message?: string };
       setActionError(`删除失败：${e.message || "请稍后重试"}`);
@@ -447,34 +555,10 @@ export default function EvidenceSection({ projectId }: Props) {
               登记一条新证据
             </div>
 
+            {/* Challenge 选择器已提取到 ProjectDetail 区域③顶部（唯一入口）*/}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {/* Challenge 选择 */}
-              <div>
-                <label className="text-xs font-medium text-slate-600 block mb-1">
-                  关联的 AI 质询 <span className="text-red-500">*</span>
-                </label>
-                <select
-                  value={selectedChallengeId}
-                  onChange={(e) => {
-                    setSelectedChallengeId(
-                      e.target.value === "" ? "" : Number(e.target.value),
-                    );
-                    setForm((f) => ({ ...f, hypothesis_idx: null }));
-                  }}
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:border-transparent"
-                >
-                  <option value="">— 请选择一次成功的 AI 质询 —</option>
-                  {succeededChallenges.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      #{c.id} · {fmtDate(c.created_at)} · {c.hypotheses_count}H/
-                      {c.questions_count}Q
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              {/* 假设选择 */}
-              <div>
+              {/* 关联假设（Challenge 上下文由外部选择器提供）*/}
+              <div className="md:col-span-2">
                 <label className="text-xs font-medium text-slate-600 block mb-1">
                   关联假设
                 </label>
@@ -620,10 +704,10 @@ export default function EvidenceSection({ projectId }: Props) {
           {evidences.length > 0 && (
             <div className="rounded-lg border border-slate-200 bg-white p-4">
               <div className="text-sm font-semibold text-slate-900 mb-3">
-                证据汇总（按当前选中的 Challenge #{selectedChallengeId} 假设计算）
+                证据汇总（按当前选中的质询 #{selectedChallengeId} 假设计算）
               </div>
 
-              {selectedChallengeId === "" || selectedChallengeId === null ? (
+              {selectedChallengeId === null ? (
                 <div className="text-xs text-slate-500">
                   汇总需要先在上方选中一个 AI 质询记录。
                 </div>
@@ -680,6 +764,208 @@ export default function EvidenceSection({ projectId }: Props) {
                 </div>
               )}
             </div>
+          )}
+
+          {/* ========== S2：Hypothesis 生命周期管理 ========== */}
+          {selectedChallengeDetail && selectedChallengeId !== null && (
+            <div className="rounded-lg border border-slate-200 bg-white p-4">
+              <div className="flex items-center justify-between mb-3">
+                <div className="text-sm font-semibold text-slate-900">
+                  假设生命周期管理
+                  <span className="ml-2 text-xs font-normal text-slate-500">
+                    （质询 #{selectedChallengeId} · 共 {selectedChallengeDetail.hypotheses.length} 条）
+                  </span>
+                </div>
+                <button
+                  onClick={async () => {
+                    if (showHistoryPanel) {
+                      setShowHistoryPanel(false);
+                    } else {
+                      setShowHistoryPanel(true);
+                      await loadHistory(Number(selectedChallengeId!));
+                    }
+                  }}
+                  className="text-xs text-sky-600 hover:text-sky-700"
+                >
+                  {showHistoryPanel ? "隐藏生命周期 History" : "查看生命周期 History →"}
+                </button>
+              </div>
+
+              {/* 撤回/恢复 错误提示 */}
+              {withdrawError && (
+                <div className="mb-3 rounded-lg bg-red-50 border border-red-200 text-red-700 px-3 py-2 text-xs">
+                  {withdrawError}
+                </div>
+              )}
+
+              {/* 假设列表 */}
+              <div className="space-y-2">
+                {selectedChallengeDetail.hypotheses.map((h, idx) => {
+                  const isWithdrawn = h.status === "withdrawn";
+                  return (
+                    <div
+                      key={idx}
+                      className={
+                        "rounded-lg border px-3 py-2 text-xs " +
+                        (isWithdrawn
+                          ? "border-amber-300 bg-amber-50/50"
+                          : "border-slate-200 bg-white")
+                      }
+                    >
+                      <div className="flex items-start gap-2">
+                        <span className="shrink-0 w-6 text-slate-400">
+                          H{idx + 1}
+                        </span>
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={
+                                "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium " +
+                                (isWithdrawn
+                                  ? "bg-amber-100 text-amber-700"
+                                  : "bg-green-100 text-green-700")
+                              }
+                            >
+                              {isWithdrawn ? "🚫 已撤回" : "✓ 有效"}
+                            </span>
+                            {h.hypothesis_type && (
+                              <span className="text-[10px] text-slate-400">
+                                {h.hypothesis_type}
+                              </span>
+                            )}
+                          </div>
+                          <div className={
+                            "mt-1 text-slate-700 " +
+                            (isWithdrawn ? "line-through opacity-60" : "")
+                          }>
+                            {h.content}
+                          </div>
+                          {isWithdrawn && h.withdrawn_reason && (
+                            <div className="mt-1 text-[10px] text-amber-600">
+                              撤回原因：{h.withdrawn_reason}
+                              {h.withdrawn_at && (
+                                <span className="ml-2 text-amber-500">
+                                  · {new Date(h.withdrawn_at).toLocaleString()}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* 操作按钮 */}
+                        <div className="shrink-0">
+                          {isWithdrawn ? (
+                            <button
+                              onClick={() => handleReactivate(idx)}
+                              disabled={withdrawLoadingIdx === idx}
+                              className="rounded px-2 py-1 text-[11px] border border-emerald-400 text-emerald-700 hover:bg-emerald-50 disabled:opacity-60"
+                            >
+                              {withdrawLoadingIdx === idx ? "处理中…" : "重新激活"}
+                            </button>
+                          ) : (
+                            <button
+                              onClick={() => {
+                                const reason = window.prompt(
+                                  "撤回原因（选填，可直接取消）：",
+                                );
+                                if (reason !== undefined) {
+                                  handleWithdraw(idx, reason || null);
+                                }
+                              }}
+                              disabled={withdrawLoadingIdx === idx}
+                              className="rounded px-2 py-1 text-[11px] border border-amber-400 text-amber-700 hover:bg-amber-50 disabled:opacity-60"
+                            >
+                              {withdrawLoadingIdx === idx ? "处理中…" : "撤回"}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* 生命周期 History 面板 */}
+              {showHistoryPanel && (
+                <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-3">
+                  <div className="text-xs font-semibold text-slate-700 mb-2">
+                    生命周期 History
+                  </div>
+                  {historyLoading ? (
+                    <div className="text-xs text-slate-500 py-2">加载中…</div>
+                  ) : lifecycleHistory.length === 0 ? (
+                    <div className="text-xs text-slate-500 py-2">
+                      暂无撤回 / 重新激活记录
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {lifecycleHistory.map((item) => {
+                        const isWithdrawnAction = item.action === "withdrawn";
+                        return (
+                          <div
+                            key={item.id}
+                            className={
+                              "rounded border px-2 py-1.5 text-[11px] " +
+                              (isWithdrawnAction
+                                ? "border-amber-200 bg-amber-50"
+                                : "border-green-200 bg-green-50")
+                            }
+                          >
+                            <div className="flex items-center gap-2 text-slate-700">
+                              <span
+                                className={
+                                  "rounded px-1.5 py-0.5 text-[10px] font-medium " +
+                                  (isWithdrawnAction
+                                    ? "bg-amber-100 text-amber-700"
+                                    : "bg-green-100 text-green-700")
+                                }
+                              >
+                                {isWithdrawnAction ? "撤回" : "重新激活"}
+                              </span>
+                              <span>H{item.hypothesis_idx + 1}</span>
+                              <span className="text-slate-400">
+                                {item.previous_status ?? "—"} → {item.new_status ?? "—"}
+                              </span>
+                              <span className="text-slate-400">
+                                · {item.by}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between mt-1 text-[10px] text-slate-500">
+                              {item.reason ? (
+                                <span>原因：{item.reason}</span>
+                              ) : (
+                                <span className="text-slate-400">
+                                  {item.new_status === "active" ? "重新激活（清除撤回标记）" : ""}
+                                </span>
+                              )}
+                              <span>
+                                {new Date(item.created_at).toLocaleString()}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* ========== S3 Phase A：Challenge 级正式 Evaluation 汇总 ========== */}
+          {selectedChallengeId !== null && (
+            <EvaluationSummaryPanel
+              challengeId={Number(selectedChallengeId)}
+              refreshTick={summaryRefreshTick}
+            />
+          )}
+
+          {/* ========== S3 Phase B：Challenge 级 AI 辅助诊断 ========== */}
+          {selectedChallengeId !== null && (
+            <ChallengeAIDiagnosis
+              challengeId={Number(selectedChallengeId)}
+              refreshTick={aiDiagnosisRefreshTick}
+            />
           )}
 
           {/* ========== 证据列表 ========== */}
@@ -749,13 +1035,15 @@ export default function EvidenceSection({ projectId }: Props) {
                             // 传全项目所有 Challenge 的 hypotheses 不现实，这里只传选中的
                             selectedChallengeDetail?.hypotheses ?? []
                           }
-                          selectedChallengeId={
-                            selectedChallengeId === ""
-                              ? null
-                              : Number(selectedChallengeId)
-                          }
+                          selectedChallengeId={selectedChallengeId}
                           onStatusChange={handleChangeStatus}
                           onDeleteRequest={(id) => setDeletingId(id)}
+                          onOpenEvaluation={
+                            // 只在选中 Challenge 存在时允许评价
+                            selectedChallengeDetail
+                              ? (e) => setEvaluationModalEvidence(e)
+                              : undefined
+                          }
                           updatingId={updatingId}
                           updatingNewStatus={updatingNewStatus}
                         />
@@ -798,6 +1086,18 @@ export default function EvidenceSection({ projectId }: Props) {
           </div>
         </div>
       )}
+
+      {/* S1: EvidenceEvaluation Modal */}
+      {evaluationModalEvidence && selectedChallengeDetail && (
+        <EvaluationPanel
+          evidence={{
+            id: evaluationModalEvidence.id,
+            name: evaluationModalEvidence.name,
+          }}
+          hypotheses={selectedChallengeDetail.hypotheses}
+          onClose={() => setEvaluationModalEvidence(null)}
+        />
+      )}
     </section>
   );
 }
@@ -810,6 +1110,7 @@ interface RowProps {
   selectedChallengeId: number | null; // 当前选中 Challenge，用于判断是否能显示真实假设内容
   onStatusChange: (id: number, newStatus: EvidenceStatus) => void;
   onDeleteRequest: (id: number) => void;
+  onOpenEvaluation?: (evidence: EvidenceListItem) => void;
   updatingId: number | null;
   updatingNewStatus: string;
 }
@@ -820,6 +1121,7 @@ function EvidenceRow({
   selectedChallengeId,
   onStatusChange,
   onDeleteRequest,
+  onOpenEvaluation,
   updatingId,
   updatingNewStatus,
 }: RowProps) {
@@ -902,6 +1204,17 @@ function EvidenceRow({
         >
           删除
         </button>
+
+        {onOpenEvaluation && (
+          <button
+            onClick={() => onOpenEvaluation(evidence)}
+            disabled={isUpdating}
+            title="评价此证据对假设的意义"
+            className="text-[11px] px-2 py-1 rounded border border-sky-200 text-sky-600 hover:bg-sky-50 disabled:opacity-50"
+          >
+            评价
+          </button>
+        )}
       </div>
     </div>
   );

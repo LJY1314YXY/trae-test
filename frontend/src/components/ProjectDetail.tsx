@@ -1,15 +1,28 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   ChallengeListItem,
   ChallengeResponse,
+  EvidenceListItem,
   ProjectResponse,
 } from "../types/project";
 import { api } from "../api/client";
 import EvidenceSection from "./EvidenceSection";
+import HypothesisAssessmentPanel from "./HypothesisAssessmentPanel";
+import ArchiveViewer from "./ArchiveViewer";
 
 // ---------- 阶段 2.3：风险归纳类型 ----------
 
 type RiskPriority = "high" | "medium" | "watch";
+
+/** 单条假设的证据核验状态聚合结果。 */
+interface HypothesisEvidenceStat {
+  hypothesis_idx: number | null; // null 表示整体证据
+  total: number;
+  pending: number;
+  in_progress: number;
+  verified: number;
+  not_passed: number;
+}
 
 interface RiskItem {
   title: string;
@@ -20,6 +33,10 @@ interface RiskItem {
   verificationPlan: string; // 建议验证
   sources: string[];      // ["H1", "Q3"]
   category: string;      // hypothesis_type 或 role
+  /** 该 RiskItem 覆盖的 hypothesis_idx 集合（用于从 byCategory 反查） */
+  hypothesis_indices: number[];
+  /** 按假设索引聚合的证据核验统计（可为空数组） */
+  evidenceByHypothesis: HypothesisEvidenceStat[];
 }
 
 const PRIORITY_META: Record<
@@ -178,8 +195,19 @@ function _basisText(
   return parts.join("；");
 }
 
-/** 阶段 2.3 主函数：从 ChallengeResponse 聚合出风险条目 */
-export function buildRiskSummary(resp: ChallengeResponse): RiskItem[] {
+/** 阶段 2.3 主函数：从 ChallengeResponse 聚合出风险条目。
+ *
+ * evidences 和 challengeId 可选：
+ *   - 两者都传入且 challengeId 有效 → 读取当前 Challenge 的真实 Evidence 数据，
+ *     追加 evidenceByHypothesis 聚合结果；
+ *   - evidences 为 null/undefined/空数组，或 challengeId 为 null →
+ *     自动退化到"只有 AI 原始评估"的行为，evidenceByHypothesis 全为空数组。
+ */
+export function buildRiskSummary(
+  resp: ChallengeResponse,
+  evidences?: EvidenceListItem[] | null,
+  challengeId?: number | null,
+): RiskItem[] {
   const hypotheses = resp.hypotheses ?? [];
   const questions = resp.questions ?? [];
 
@@ -345,6 +373,42 @@ export function buildRiskSummary(resp: ChallengeResponse): RiskItem[] {
     for (const h of data.hypothesisRisks) sources.push(`H${h.idx + 1}`);
     for (const q of data.questionRisks) sources.push(`Q${q.idx + 1}`);
 
+    // 本 RiskItem 覆盖的 hypothesis_idx 集合（来自 data.hypothesisRisks）
+    const hypothesis_indices = data.hypothesisRisks.map((h) => h.idx);
+
+    // Step 3.5: 追加 evidence 聚合（严格过滤 challengeId）
+    // 只要 challengeId 非空且本 RiskItem 覆盖了 hypothesis，就为每个 hypothesis_idx
+    // 建统计桶（哪怕 evidences 为空数组也生成 total=0 的桶，让 RiskCard 能显示"暂无登记证据"）
+    let evidenceByHypothesis: HypothesisEvidenceStat[] = [];
+    if (challengeId != null && hypothesis_indices.length > 0) {
+      // evidences 为 null/undefined 时兜底为空数组 → filtered 为空
+      const evList = evidences ?? [];
+      const filtered = evList.filter(
+        (ev) => ev.challenge_id === challengeId,
+      );
+      // 为 hypothesis_indices 中每个 idx 建桶（哪怕 filtered 为空也会生成 total=0 的桶）
+      evidenceByHypothesis = hypothesis_indices.map((idx) => {
+        const stat: HypothesisEvidenceStat = {
+          hypothesis_idx: idx,
+          total: 0,
+          pending: 0,
+          in_progress: 0,
+          verified: 0,
+          not_passed: 0,
+        };
+        for (const ev of filtered) {
+          if (ev.hypothesis_idx !== idx) continue;
+          stat.total += 1;
+          const s = ev.status;
+          if (s === "pending") stat.pending += 1;
+          else if (s === "in_progress") stat.in_progress += 1;
+          else if (s === "verified") stat.verified += 1;
+          else if (s === "not_passed") stat.not_passed += 1;
+        }
+        return stat;
+      });
+    }
+
     result.push({
       title,
       description,
@@ -354,6 +418,8 @@ export function buildRiskSummary(resp: ChallengeResponse): RiskItem[] {
       verificationPlan,
       sources,
       category: cat,
+      hypothesis_indices,
+      evidenceByHypothesis,
     });
   }
 
@@ -369,15 +435,39 @@ export function buildRiskSummary(resp: ChallengeResponse): RiskItem[] {
 function HypothesisCard({
   h,
   idx,
+  active,
+  onSelect,
 }: {
   h: ChallengeResponse["hypotheses"][number];
   idx: number;
+  active?: boolean;
+  onSelect?: (idx: number) => void;
 }) {
+  const isWithdrawn = h.status === "withdrawn";
+  const clickable = !!onSelect && !isWithdrawn;
   return (
-    <div className="rounded-lg border border-slate-200 bg-white p-4">
+    <button
+      type="button"
+      onClick={clickable ? () => onSelect!(idx) : undefined}
+      disabled={!clickable}
+      className={`w-full rounded-lg border bg-white p-4 text-left transition-all ${
+        isWithdrawn
+          ? "border-slate-200 opacity-60 cursor-not-allowed"
+          : active
+            ? "border-indigo-400 ring-2 ring-indigo-200 shadow-sm"
+            : clickable
+              ? "border-slate-200 hover:border-indigo-300 hover:shadow-sm cursor-pointer"
+              : "border-slate-200"
+      }`}
+    >
       <div className="flex items-start justify-between gap-3 mb-2">
         <div className="text-sm font-semibold text-slate-900 leading-snug">
           H{idx + 1}. {h.content}
+          {isWithdrawn && (
+            <span className="ml-2 text-[11px] px-1.5 py-0.5 rounded bg-slate-200 text-slate-500 font-normal">
+              已撤回
+            </span>
+          )}
         </div>
         <div className="flex gap-1.5 shrink-0">
           <span className="text-[11px] px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 font-medium">
@@ -406,7 +496,7 @@ function HypothesisCard({
           <div className="text-slate-700">{h.suggestion || "—"}</div>
         </div>
       </div>
-    </div>
+    </button>
   );
 }
 
@@ -453,6 +543,9 @@ function QuestionCard({
 
 function RiskCard({ risk }: { risk: RiskItem }) {
   const meta = PRIORITY_META[risk.priority];
+  // 判断是否有任何假设的证据统计（哪怕 total=0 也要展示"暂无登记证据"）
+  const hasAnyHypothesis = risk.evidenceByHypothesis.length > 0;
+
   return (
     <div className="rounded-lg border border-slate-200 bg-white p-4">
       <div className="flex items-start justify-between gap-3 mb-2">
@@ -496,13 +589,116 @@ function RiskCard({ risk }: { risk: RiskItem }) {
           </div>
         </div>
       </div>
+
+      {/* ========== 用户实际证据核验现状（M4 新增） ========== */}
+      {hasAnyHypothesis && (
+        <div className="mt-3 pt-3 border-t border-slate-100">
+          <div className="flex items-center justify-between mb-1.5">
+            <div className="text-[11px] text-slate-500 font-medium uppercase tracking-wide">
+              📝 用户证据核验现状
+            </div>
+            <div className="text-[10px] text-slate-400 leading-relaxed max-w-[60%] text-right">
+              仅反映材料核验进度，不代表对假设的支持或反驳方向
+            </div>
+          </div>
+          <div className="space-y-1.5">
+            {risk.evidenceByHypothesis.map((stat) => {
+              const idxLabel = stat.hypothesis_idx === null
+                ? "整体关联证据"
+                : `H${stat.hypothesis_idx + 1}`;
+              if (stat.total === 0) {
+                return (
+                  <div
+                    key={`${stat.hypothesis_idx ?? "overall"}`}
+                    className="flex items-center gap-2 text-[11px] text-slate-400"
+                  >
+                    <span className="font-mono shrink-0">{idxLabel}</span>
+                    <span>暂无登记证据</span>
+                  </div>
+                );
+              }
+              return (
+                <div
+                  key={`${stat.hypothesis_idx ?? "overall"}`}
+                  className="flex items-center gap-2 text-[11px]"
+                >
+                  <span className="font-mono text-slate-600 shrink-0 w-16">
+                    {idxLabel}
+                  </span>
+                  <span className="text-slate-500">共 {stat.total}</span>
+                  {stat.pending > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-600">
+                      待 {stat.pending}
+                    </span>
+                  )}
+                  {stat.in_progress > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-full bg-sky-100 text-sky-700">
+                      验 {stat.in_progress}
+                    </span>
+                  )}
+                  {stat.verified > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-full bg-green-100 text-green-700">
+                      通 {stat.verified}
+                    </span>
+                  )}
+                  {stat.not_passed > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-full bg-red-100 text-red-700">
+                      未 {stat.not_passed}
+                    </span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
 
-function RiskSummaryBlock({ result }: { result: ChallengeResponse }) {
+function RiskSummaryBlock({
+  result,
+  evidences,
+  challengeId,
+  evidencesLoading,
+  evidencesError,
+}: {
+  result: ChallengeResponse;
+  evidences?: EvidenceListItem[] | null;
+  challengeId?: number | null;
+  evidencesLoading?: boolean;
+  evidencesError?: string | null;
+}) {
   // useMemo 避免每次 render 重新聚合
-  const risks = useMemo(() => buildRiskSummary(result), [result]);
+  const risks = useMemo(
+    () => buildRiskSummary(result, evidences ?? null, challengeId ?? null),
+    [result, evidences, challengeId],
+  );
+
+  // ========== M3: 整体关联证据（hypothesis_idx=null）独立统计 ==========
+  const overallStat = useMemo(() => {
+    if (challengeId == null || !evidences || evidences.length === 0) return null;
+    const filtered = evidences.filter(
+      (ev) => ev.challenge_id === challengeId && ev.hypothesis_idx === null,
+    );
+    if (filtered.length === 0) return null;
+    const stat: HypothesisEvidenceStat = {
+      hypothesis_idx: null,
+      total: filtered.length,
+      pending: 0,
+      in_progress: 0,
+      verified: 0,
+      not_passed: 0,
+    };
+    for (const ev of filtered) {
+      const s = ev.status;
+      if (s === "pending") stat.pending += 1;
+      else if (s === "in_progress") stat.in_progress += 1;
+      else if (s === "verified") stat.verified += 1;
+      else if (s === "not_passed") stat.not_passed += 1;
+    }
+    return stat;
+  }, [evidences, challengeId]);
 
   return (
     <div className="rounded-xl border border-amber-200 bg-amber-50/40 p-5">
@@ -521,6 +717,16 @@ function RiskSummaryBlock({ result }: { result: ChallengeResponse }) {
         </span>
       </div>
 
+      {/* 证据加载状态提示 */}
+      {evidencesLoading && (
+        <div className="mt-2 text-xs text-slate-500">证据加载中…</div>
+      )}
+      {evidencesError && (
+        <div className="mt-2 text-xs rounded-lg bg-red-50 border border-red-200 text-red-700 px-3 py-2">
+          证据加载失败：{evidencesError}
+        </div>
+      )}
+
       {risks.length === 0 ? (
         <div className="mt-3 text-sm text-slate-500">
           本次质询未能提取出可归纳的风险条目（原始质询结果为空）。
@@ -532,11 +738,62 @@ function RiskSummaryBlock({ result }: { result: ChallengeResponse }) {
           ))}
         </div>
       )}
+
+      {/* ========== M3: 整体关联证据独立展示块 ========== */}
+      {overallStat && (
+        <div className="mt-4 pt-3 border-t border-amber-200/60">
+          <div className="text-[11px] text-slate-600 font-medium uppercase tracking-wide mb-2">
+            🌐 本次质询整体关联证据（不针对某条具体假设）
+          </div>
+          <div className="flex items-center gap-3 text-[12px]">
+            <span className="text-slate-600">共 {overallStat.total}</span>
+            {overallStat.pending > 0 && (
+              <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">
+                待核验 {overallStat.pending}
+              </span>
+            )}
+            {overallStat.in_progress > 0 && (
+              <span className="px-2 py-0.5 rounded-full bg-sky-100 text-sky-700">
+                核验中 {overallStat.in_progress}
+              </span>
+            )}
+            {overallStat.verified > 0 && (
+              <span className="px-2 py-0.5 rounded-full bg-green-100 text-green-700">
+                已核验 {overallStat.verified}
+              </span>
+            )}
+            {overallStat.not_passed > 0 && (
+              <span className="px-2 py-0.5 rounded-full bg-red-100 text-red-700">
+                未通过 {overallStat.not_passed}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
 
-function ChallengeResultBlock({ result }: { result: ChallengeResponse }) {
+function ChallengeResultBlock({
+  result,
+  evidences,
+  challengeId,
+  evidencesLoading,
+  evidencesError,
+  activeHypothesisIdx,
+  onSelectHypothesis,
+  showHypotheses = true,
+}: {
+  result: ChallengeResponse;
+  evidences?: EvidenceListItem[] | null;
+  challengeId?: number | null;
+  evidencesLoading?: boolean;
+  evidencesError?: string | null;
+  activeHypothesisIdx?: number | null;
+  onSelectHypothesis?: (idx: number | null) => void;
+  /** Phase B: 是否渲染 HypothesisCard 列表（区域③独立展示时传 false） */
+  showHypotheses?: boolean;
+}) {
   return (
     <div className="rounded-xl border border-indigo-200 bg-indigo-50/40 p-5 space-y-5">
       <div className="flex items-center justify-between">
@@ -553,19 +810,40 @@ function ChallengeResultBlock({ result }: { result: ChallengeResponse }) {
         </span>
       </div>
 
-      <div>
-        <div className="text-sm font-semibold text-slate-900 mb-2">
-          创业假设拆解（{result.hypotheses.length} 条）
+      {showHypotheses && (
+        <div>
+          <div className="flex items-center justify-between mb-2">
+            <div className="text-sm font-semibold text-slate-900">
+              创业假设拆解（{result.hypotheses.length} 条）
+            </div>
+            {onSelectHypothesis && (
+              <span className="text-[11px] text-slate-500">
+                点击活跃的假设开始审查
+              </span>
+            )}
+          </div>
+          <div className="space-y-2.5">
+            {result.hypotheses.map((h, i) => (
+              <HypothesisCard
+                key={i}
+                h={h}
+                idx={i}
+                active={activeHypothesisIdx === i}
+                onSelect={onSelectHypothesis ? () => onSelectHypothesis(i) : undefined}
+              />
+            ))}
+          </div>
         </div>
-        <div className="space-y-2.5">
-          {result.hypotheses.map((h, i) => (
-            <HypothesisCard key={i} h={h} idx={i} />
-          ))}
-        </div>
-      </div>
+      )}
 
       {/* 阶段 2.3：风险总览 —— 假设拆解之后，四角色质询之前 */}
-      <RiskSummaryBlock result={result} />
+      <RiskSummaryBlock
+        result={result}
+        evidences={evidences}
+        challengeId={challengeId}
+        evidencesLoading={evidencesLoading}
+        evidencesError={evidencesError}
+      />
 
       <div>
         <div className="text-sm font-semibold text-slate-900 mb-2">
@@ -583,6 +861,19 @@ function ChallengeResultBlock({ result }: { result: ChallengeResponse }) {
 
 // ---------- 主组件 ----------
 
+// ---------- Phase A：四区域导航 ----------
+
+type SectionKey = "info" | "challenge" | "evidence" | "assessment";
+
+const SECTIONS: { key: SectionKey; label: string; icon: string }[] = [
+  { key: "info", label: "方案信息", icon: "📋" },
+  { key: "challenge", label: "AI 反向质询", icon: "🤖" },
+  { key: "evidence", label: "假设 & 证据", icon: "📝" },
+  { key: "assessment", label: "假设审查", icon: "🎯" },
+];
+
+// ---------- 主组件 ----------
+
 export default function ProjectDetail({
   project,
   loading,
@@ -595,7 +886,14 @@ export default function ProjectDetail({
   const [deleting, setDeleting] = useState(false);
   const [delErr, setDelErr] = useState<string | null>(null);
 
-  // 阶段 2.2 Challenge 相关状态
+  // ====== Phase A：四区域导航 ======
+  const [activeSection, setActiveSection] = useState<SectionKey>("info");
+
+  // ====== Phase A：Challenge 列表（ProjectDetail 统一持有，后端 created_at DESC）======
+  const [challenges, setChallenges] = useState<ChallengeListItem[]>([]);
+  const [challengesLoading, setChallengesLoading] = useState(false);
+
+  // ====== 阶段 2.2 Challenge 相关状态 ======
   const [challengeLoading, setChallengeLoading] = useState(false);
   const [challengeError, setChallengeError] = useState<string | null>(null);
   const [latestChallenge, setLatestChallenge] = useState<ChallengeResponse | null>(
@@ -609,6 +907,223 @@ export default function ProjectDetail({
     null,
   );
   const [selectedHistoryLoading, setSelectedHistoryLoading] = useState(false);
+
+  // ====== Phase A：区域③ Challenge 选择（ProjectDetail 唯一持有）======
+  const [selectedChallengeId, setSelectedChallengeId] = useState<number | null>(null);
+  const [selectedChallengeDetail, setSelectedChallengeDetail] =
+    useState<ChallengeResponse | null>(null);
+  const [selectedChallengeDetailLoading, setSelectedChallengeDetailLoading] =
+    useState(false);
+  const _activeDetailReqId = useRef(0);
+
+  // ====== Phase A：区域④独立 Challenge + Hypothesis 双层选择 ======
+  const [assessmentChallengeId, setAssessmentChallengeId] = useState<number | null>(null);
+  const [assessmentChallengeDetail, setAssessmentChallengeDetail] =
+    useState<ChallengeResponse | null>(null);
+  const [assessmentChallengeLoading, setAssessmentChallengeLoading] =
+    useState(false);
+  const [assessmentHypothesisIdx, setAssessmentHypothesisIdx] =
+    useState<number | null>(null);
+  const _activeAssessmentDetailReqId = useRef(0);
+  // 初始化只跑一次的开关
+  const [assessmentInitDone, setAssessmentInitDone] = useState(false);
+
+  // ====== M1: Evidence 数据（ProjectDetail 统一持有）======
+  const [evidences, setEvidences] = useState<EvidenceListItem[]>([]);
+  const [evidencesLoading, setEvidencesLoading] = useState(false);
+  const [evidencesError, setEvidencesError] = useState<string | null>(null);
+  const _activeEvidenceReqId = useRef(0);
+
+  // ====== S4 AI 审查草案 V1：每次 Assessment 提交 / 撤回 / 恢复后 +1，驱动 AssessmentPanel 刷新 ======
+  const [assessmentRefreshTick, setAssessmentRefreshTick] = useState(0);
+
+  // ====== Phase 3：withdrawn Hypothesis 只读历史 Modal ======
+  const [showWithdrawnHistory, setShowWithdrawnHistory] = useState(false);
+  const [withdrawnHistoryChallengeId, setWithdrawnHistoryChallengeId] = useState<number | null>(null);
+  const [withdrawnHistoryIdx, setWithdrawnHistoryIdx] = useState<number | null>(null);
+  const [withdrawnHistoryList, setWithdrawnHistoryList] = useState<unknown[]>([]);
+  const [withdrawnHistoryLoading, setWithdrawnHistoryLoading] = useState(false);
+  const [withdrawnArchiveId, setWithdrawnArchiveId] = useState<number | null>(null);
+  const [withdrawnArchiveContent, setWithdrawnArchiveContent] = useState<string | null>(null);
+  const [withdrawnArchiveLoading, setWithdrawnArchiveLoading] = useState(false);
+  // 探测 withdrawn History 对应的 archive_snapshot 存在性
+  const [withdrawnArchiveExistsMap, setWithdrawnArchiveExistsMap] = useState<
+    Record<number, boolean | null>
+  >({});
+  const [withdrawnArchiveProbeErr, setWithdrawnArchiveProbeErr] = useState<
+    Record<number, string>
+  >({});
+
+  // ====== Phase A：succeededChallenges 计算（保留后端 created_at DESC 顺序）======
+  const succeededChallenges = useMemo(
+    () => challenges.filter((c) => c.status === "succeeded"),
+    [challenges],
+  );
+
+  // ====== Phase A：加载 Challenge 列表 ======
+  async function loadChallenges() {
+    setChallengesLoading(true);
+    try {
+      const items = await api.listChallenges(project.id);
+      setChallenges(items);
+    } catch (err) {
+      console.warn("loadChallenges failed", err);
+    } finally {
+      setChallengesLoading(false);
+    }
+  }
+
+  // ====== Phase A：初始加载 + project.id 变化时刷新 ======
+  useEffect(() => {
+    loadChallenges();
+    loadHistory();
+    refreshEvidences();
+    // latestChallenge 保持原有的加载逻辑（handleStartChallenge 成功后 setLatestChallenge）
+    // 这里只负责列表和历史
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [project.id]);
+
+  // ====== Phase A：区域③ selectedChallengeId 自动选中最新 ======
+  // 只在 selectedChallengeId 为空时自动选中，用户手动选后不覆盖
+  useEffect(() => {
+    const currentExists =
+      selectedChallengeId !== null &&
+      succeededChallenges.some((c) => c.id === selectedChallengeId);
+
+    if (
+      !currentExists &&
+      succeededChallenges.length > 0 &&
+      selectedChallengeId === null
+    ) {
+      // 用后端 created_at DESC 返回顺序 — 最新在索引 0
+      setSelectedChallengeId(succeededChallenges[0].id);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [succeededChallenges]);
+
+  // ====== Phase A：区域③ Challenge 详情加载（selectedChallengeId 变化触发）======
+  useEffect(() => {
+    if (selectedChallengeId === null) {
+      setSelectedChallengeDetail(null);
+      setSelectedChallengeDetailLoading(false);
+      return;
+    }
+    // 修正 2: A→B 切换时立即清空旧详情 + 旧依赖状态
+    setSelectedChallengeDetail(null);
+    let cancelled = false;
+    const myReqId = ++_activeDetailReqId.current;
+    setSelectedChallengeDetailLoading(true);
+
+    api
+      .getChallenge(selectedChallengeId)
+      .then((data) => {
+        if (_activeDetailReqId.current !== myReqId) return;
+        if (cancelled) return;
+        setSelectedChallengeDetail(data);
+      })
+      .catch((err) => {
+        if (_activeDetailReqId.current !== myReqId) return;
+        if (cancelled) return;
+        console.warn("load selected challenge detail failed", err);
+        setSelectedChallengeDetail(null);
+      })
+      .finally(() => {
+        if (_activeDetailReqId.current === myReqId) {
+          setSelectedChallengeDetailLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedChallengeId]);
+
+  // ====== Phase A：区域④ 初始化 useEffect（只跑一次，带门控）======
+  // 修正 1: 只有 activeSection === "assessment" 时才执行；区分加载中 vs 加载完成空列表
+  useEffect(() => {
+    // 门控 1: 区域④未激活 — 不初始化
+    if (activeSection !== "assessment") return;
+    // 门控 2: Challenge 列表还在加载 — 等它完成
+    if (challengesLoading) return;
+    // 门控 3: 已初始化过 — 不重复
+    if (assessmentInitDone) return;
+    // 门控 4: 加载完成但没有成功记录 — 空态，不标记 initialized（留给未来 Challenge 完成后重跑）
+    if (succeededChallenges.length === 0) return;
+
+    // 三档优先级：区域③当前有有效选择 → 最新成功记录
+    const region3HasValid =
+      selectedChallengeId !== null &&
+      succeededChallenges.some((c) => c.id === selectedChallengeId);
+
+    const chosen = region3HasValid
+      ? selectedChallengeId!
+      : succeededChallenges[0].id;
+
+    setAssessmentChallengeId(chosen);
+    setAssessmentInitDone(true); // 标记已初始化，后续 effect 不再覆盖
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    assessmentInitDone,
+    succeededChallenges,
+    activeSection,
+    challengesLoading,
+  ]);
+
+  // ====== Phase A：区域④ Challenge 失效检测 — 只有 assessmentChallengeId 不在 succeededChallenges 里才自动重选 ======
+  useEffect(() => {
+    if (assessmentChallengeId === null) return;
+    const stillValid = succeededChallenges.some(
+      (c) => c.id === assessmentChallengeId,
+    );
+    if (!stillValid && succeededChallenges.length > 0) {
+      setAssessmentChallengeId(succeededChallenges[0].id);
+    }
+  }, [succeededChallenges, assessmentChallengeId]);
+
+  // ====== Phase A：区域④ Challenge 详情加载（assessmentChallengeId 变化触发）======
+  useEffect(() => {
+    if (assessmentChallengeId === null) {
+      setAssessmentChallengeDetail(null);
+      setAssessmentHypothesisIdx(null);
+      setAssessmentChallengeLoading(false);
+      return;
+    }
+    // 修正 2: A→B 切换时立即清空旧 Challenge 详情 + 旧 Hypothesis 选中
+    setAssessmentChallengeDetail(null);
+    setAssessmentHypothesisIdx(null);
+    let cancelled = false;
+    const myReqId = ++_activeAssessmentDetailReqId.current;
+    setAssessmentChallengeLoading(true);
+
+    api
+      .getChallenge(assessmentChallengeId)
+      .then((data) => {
+        if (_activeAssessmentDetailReqId.current !== myReqId) return;
+        if (cancelled) return;
+        setAssessmentChallengeDetail(data);
+        // 自动选中第一个 active Hypothesis（不是 withdrawn）
+        const firstActive = data.hypotheses.findIndex(
+          (h) => h.status !== "withdrawn",
+        );
+        setAssessmentHypothesisIdx(firstActive >= 0 ? firstActive : null);
+      })
+      .catch((err) => {
+        if (_activeAssessmentDetailReqId.current !== myReqId) return;
+        if (cancelled) return;
+        console.warn("load assessment challenge detail failed", err);
+        setAssessmentChallengeDetail(null);
+        setAssessmentHypothesisIdx(null);
+      })
+      .finally(() => {
+        if (_activeAssessmentDetailReqId.current === myReqId) {
+          setAssessmentChallengeLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [assessmentChallengeId]);
 
   async function handleDelete() {
     setDeleting(true);
@@ -633,6 +1148,9 @@ export default function ProjectDetail({
     try {
       const result = await api.startChallenge(project.id);
       setLatestChallenge(result);
+      // Phase A: 成功后刷新列表 + 自动选中新 Challenge（区域③默认选中最新）
+      loadChallenges();
+      setSelectedChallengeId(result.id);
     } catch (err) {
       const e = err as { message?: string; code?: string; status?: number };
       let msg = e.message || "AI 质询失败";
@@ -686,6 +1204,37 @@ export default function ProjectDetail({
     }
   }
 
+  // ====== M1: Evidence 数据获取（竞态保护 + projectId 变化自动清理） ======
+  async function refreshEvidences() {
+    const reqId = ++_activeEvidenceReqId.current;
+    setEvidencesLoading(true);
+    setEvidencesError(null);
+    try {
+      const items = await api.getProjectEvidences(project.id);
+      // 旧请求返回 → 丢弃
+      if (reqId !== _activeEvidenceReqId.current) return;
+      setEvidences(items);
+    } catch (err) {
+      if (reqId !== _activeEvidenceReqId.current) return;
+      const e = err as { message?: string };
+      setEvidencesError(e.message || "加载证据列表失败");
+    } finally {
+      if (reqId === _activeEvidenceReqId.current) {
+        setEvidencesLoading(false);
+      }
+    }
+  }
+
+  // projectId 变化：清空旧 Evidence + 重新拉取（防跨项目串数据）
+  useEffect(() => {
+    // projectId 变了，之前的请求立即作废
+    _activeEvidenceReqId.current++;
+    setEvidences([]);
+    setEvidencesError(null);
+    refreshEvidences();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [project.id]);
+
   if (loading) {
     return <div className="text-slate-500 text-center py-16">加载中…</div>;
   }
@@ -708,6 +1257,7 @@ export default function ProjectDetail({
 
   return (
     <article className="space-y-6">
+      {/* 页头（保持不变） */}
       <div className="flex items-start justify-between gap-4">
         <div>
           <button
@@ -738,138 +1288,727 @@ export default function ProjectDetail({
         </div>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-5 rounded-xl border border-slate-200 bg-white p-6">
-        <Section title="项目背景" body={project.background} />
-        <Section title="目标用户" body={project.target_users} />
-        <Section title="需要解决的问题" body={project.problem} />
-        <Section title="核心解决方案" body={project.solution} />
-        <Section title="现有替代方案" body={project.alternatives} />
-        <Section title="商业模式或运营方式" body={project.business_model} />
-        <Section
-          title="当前已有的调研或证据"
-          body={project.existing_evidence}
-        />
-      </div>
-
-      {/* 阶段 2.2 AI 质询入口 */}
-      <div className="rounded-xl border-2 border-dashed border-indigo-200 bg-indigo-50/30 p-5">
-        <div className="flex items-center justify-between gap-4 flex-wrap">
-          <div>
-            <div className="text-sm font-semibold text-slate-900">
-              🤖 开始 AI 反向质询
-            </div>
-            <div className="text-xs text-slate-600 mt-1">
-              调用 DeepSeek 分析本方案的创业假设，从「用户需求 · 市场竞争 · 技术实现 ·
-              运营成本」四个角度提出针对性问题。
-            </div>
-          </div>
-          <button
-            onClick={handleStartChallenge}
-            disabled={challengeLoading}
-            className="px-5 py-2.5 text-sm rounded-lg bg-indigo-600 text-white font-medium hover:bg-indigo-700 disabled:opacity-60 disabled:cursor-not-allowed shrink-0"
-          >
-            {challengeLoading ? "分析中…" : "开始 AI 质询"}
-          </button>
+      {/* ====== Phase A：四区域导航条（sticky）====== */}
+      <nav className="sticky top-0 z-20 rounded-xl border border-slate-200 bg-white shadow-sm">
+        <div className="flex max-sm:flex-nowrap max-sm:overflow-x-auto">
+          {SECTIONS.map((s) => {
+            const active = activeSection === s.key;
+            return (
+              <button
+                key={s.key}
+                onClick={() => setActiveSection(s.key)}
+                className={`flex-1 px-3 py-2.5 text-xs font-medium text-center transition-colors border-b-2 max-sm:flex-shrink-0 max-sm:min-w-[88px] max-sm:whitespace-nowrap ${
+                  active
+                    ? "border-indigo-500 text-indigo-700 bg-indigo-50/50"
+                    : "border-transparent text-slate-600 hover:text-slate-900 hover:bg-slate-50"
+                }`}
+              >
+                <span className="mr-1">{s.icon}</span>
+                {s.label}
+              </button>
+            );
+          })}
         </div>
-        {challengeError && (
-          <div className="mt-3 rounded-lg bg-red-50 border border-red-200 text-red-700 px-4 py-3 text-sm">
-            {challengeError}
+      </nav>
+
+      {/* ====== Phase A：四区域 keep-alive 容器 ====== */}
+
+      {/* 区域 ① 方案信息 */}
+      <section hidden={activeSection !== "info"}>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-5 rounded-xl border border-slate-200 bg-white p-6">
+          <Section title="项目背景" body={project.background} />
+          <Section title="目标用户" body={project.target_users} />
+          <Section title="需要解决的问题" body={project.problem} />
+          <Section title="核心解决方案" body={project.solution} />
+          <Section title="现有替代方案" body={project.alternatives} />
+          <Section title="商业模式或运营方式" body={project.business_model} />
+          <Section
+            title="当前已有的调研或证据"
+            body={project.existing_evidence}
+          />
+        </div>
+      </section>
+
+      {/* 区域 ② AI 反向质询 */}
+      <section hidden={activeSection !== "challenge"} className="space-y-6">
+        {/* AI 质询入口（保持不变） */}
+        <div className="rounded-xl border-2 border-dashed border-indigo-200 bg-indigo-50/30 p-5">
+          <div className="flex items-center justify-between gap-4 flex-wrap">
+            <div>
+              <div className="text-sm font-semibold text-slate-900">
+                🤖 开始 AI 反向质询
+              </div>
+              <div className="text-xs text-slate-600 mt-1">
+                调用 DeepSeek 分析本方案的创业假设，从「用户需求 · 市场竞争 · 技术实现 ·
+                运营成本」四个角度提出针对性问题。
+              </div>
+            </div>
+            <button
+              onClick={handleStartChallenge}
+              disabled={challengeLoading}
+              className="px-5 py-2.5 text-sm rounded-lg bg-indigo-600 text-white font-medium hover:bg-indigo-700 disabled:opacity-60 disabled:cursor-not-allowed shrink-0"
+            >
+              {challengeLoading ? "分析中…" : "开始 AI 质询"}
+            </button>
           </div>
+          {challengeError && (
+            <div className="mt-3 rounded-lg bg-red-50 border border-red-200 text-red-700 px-4 py-3 text-sm">
+              {challengeError}
+            </div>
+          )}
+        </div>
+
+        {/* Challenge 结果 — 使用 ProjectDetail 已加载的 latestChallenge；HypothesisCard 列表已迁到区域③ */}
+        {latestChallenge && latestChallenge.status === "succeeded" && (
+          <ChallengeResultBlock
+            result={latestChallenge}
+            evidences={evidences}
+            challengeId={latestChallenge.id}
+            evidencesLoading={evidencesLoading}
+            evidencesError={evidencesError}
+            showHypotheses={false}
+          />
         )}
-      </div>
 
-      {/* 最新 Challenge 结果 */}
-      {latestChallenge && latestChallenge.status === "succeeded" && (
-        <ChallengeResultBlock result={latestChallenge} />
-      )}
+        {/* Phase A：重命名为「AI 质询历史」明确层级（Challenge 级） */}
+        <div className="rounded-xl border border-slate-200 bg-white">
+          <button
+            onClick={() => {
+              const next = !historyOpen;
+              setHistoryOpen(next);
+              if (next && history.length === 0) loadHistory();
+            }}
+            className="w-full text-left px-5 py-3 flex items-center justify-between hover:bg-slate-50 rounded-xl"
+          >
+            <span className="text-sm font-semibold text-slate-900">
+              📜 AI 质询历史
+              {history.length > 0 && (
+                <span className="ml-2 text-xs text-slate-500 font-normal">
+                  （{history.length} 次）
+                </span>
+              )}
+            </span>
+            <span className="text-slate-400 text-lg">{historyOpen ? "−" : "+"}</span>
+          </button>
+          {historyOpen && (
+            <div className="px-5 pb-5 space-y-2">
+              {historyLoading && (
+                <div className="text-sm text-slate-500 py-4 text-center">加载中…</div>
+              )}
+              {!historyLoading && history.length === 0 && (
+                <div className="text-sm text-slate-500 py-4 text-center">
+                  暂无历史记录
+                </div>
+              )}
+              {!historyLoading &&
+                history.map((item) => (
+                  <div key={item.id} className="border border-slate-200 rounded-lg">
+                    <button
+                      onClick={() =>
+                        selectedHistoryId === item.id
+                          ? setSelectedHistoryId(null)
+                          : openHistoryItem(item.id)
+                      }
+                      className="w-full text-left px-4 py-3 hover:bg-slate-50 flex items-center justify-between gap-3"
+                    >
+                      <div className="text-sm">
+                        <span className="text-slate-900 font-medium">
+                          #{item.id} · {fmtDate(item.created_at)}
+                        </span>
+                        <span className="text-slate-500 ml-2">
+                          模型 {item.model_name}
+                        </span>
+                        {item.status === "failed" && item.error_message && (
+                          <span className="ml-2 text-red-600 text-xs">
+                            · {item.error_message}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span
+                          className={`text-[11px] px-2 py-0.5 rounded-full font-medium ${
+                            item.status === "succeeded"
+                              ? "bg-green-100 text-green-700"
+                              : "bg-red-100 text-red-700"
+                          }`}
+                        >
+                          {item.status === "succeeded"
+                            ? `成功 · ${item.hypotheses_count}H/${item.questions_count}Q`
+                            : "失败"}
+                        </span>
+                      </div>
+                    </button>
+                    {selectedHistoryId === item.id && (
+                      <div className="border-t border-slate-200 px-4 py-3">
+                        {selectedHistoryLoading && (
+                          <div className="text-sm text-slate-500">加载中…</div>
+                        )}
+                        {!selectedHistoryLoading && selectedHistory && (
+                          <ChallengeResultBlock
+                            result={selectedHistory}
+                            evidences={evidences}
+                            challengeId={selectedHistoryId}
+                            evidencesLoading={evidencesLoading}
+                            evidencesError={evidencesError}
+                            showHypotheses={false}
+                          />
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ))}
+            </div>
+          )}
+        </div>
+      </section>
 
-      {/* 阶段 3.0：证据管理面板 */}
-      <EvidenceSection projectId={project.id} />
+      {/* 区域 ③ 假设 & 证据 — EvidenceSection 改为受控；HypothesisCard 独立展示 */}
+      <section hidden={activeSection !== "evidence"} className="space-y-6">
+        {succeededChallenges.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-slate-300 bg-white p-8 text-center">
+            <div className="text-3xl mb-2">🤖</div>
+            <div className="text-sm font-semibold text-slate-700 mb-1">
+              请先完成 AI 反向质询
+            </div>
+            <div className="text-xs text-slate-500">
+              切到「AI 反向质询」Tab 启动 AI 质询后，才能登记证据和查看假设。
+            </div>
+          </div>
+        ) : (
+          <>
+            {/* 区域③顶部：操作指引 + Challenge 选择器 */}
+            <div className="rounded-xl border border-indigo-200 bg-indigo-50/40 p-5 space-y-4">
+              {/* 操作指引 */}
+              <div className="text-xs text-indigo-700">
+                💡 先选择一次反向质询记录，再查看该记录产生的假设。
+                选择假设后，可以登记和评价相关证据，并查看 AI 辅助诊断。
+              </div>
 
-      {/* 历史记录折叠面板 */}
-      <div className="rounded-xl border border-slate-200 bg-white">
-        <button
-          onClick={() => {
-            const next = !historyOpen;
-            setHistoryOpen(next);
-            if (next && history.length === 0) loadHistory();
-          }}
-          className="w-full text-left px-5 py-3 flex items-center justify-between hover:bg-slate-50 rounded-xl"
-        >
-          <span className="text-sm font-semibold text-slate-900">
-            📜 历史质询记录
-            {history.length > 0 && (
-              <span className="ml-2 text-xs text-slate-500 font-normal">
-                （{history.length} 次）
-              </span>
-            )}
-          </span>
-          <span className="text-slate-400 text-lg">{historyOpen ? "−" : "+"}</span>
-        </button>
-        {historyOpen && (
-          <div className="px-5 pb-5 space-y-2">
-            {historyLoading && (
-              <div className="text-sm text-slate-500 py-4 text-center">加载中…</div>
-            )}
-            {!historyLoading && history.length === 0 && (
-              <div className="text-sm text-slate-500 py-4 text-center">
-                暂无历史记录
+              {/* Challenge 选择器（唯一入口） */}
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  当前正在查看的 AI 反向质询
+                </label>
+                <select
+                  value={selectedChallengeId ?? ""}
+                  onChange={(e) => {
+                    const id = e.target.value === "" ? null : Number(e.target.value);
+                    setSelectedChallengeId(id);
+                  }}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
+                >
+                  <option value="">— 请选择一次成功的 AI 质询 —</option>
+                  {succeededChallenges.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      #{c.id} · {fmtDate(c.created_at)} · {c.hypotheses_count}H/{c.questions_count}Q
+                    </option>
+                  ))}
+                </select>
+                {selectedChallengeDetailLoading && (
+                  <div className="mt-1 text-[11px] text-indigo-600">加载假设详情中…</div>
+                )}
+              </div>
+            </div>
+
+            {/* Phase B: HypothesisCard 独立列表 — 锚定区域③当前 selectedChallengeId */}
+            {selectedChallengeDetail && !selectedChallengeDetailLoading && (
+              <div className="rounded-xl border border-slate-200 bg-white p-5">
+                <div className="flex items-center justify-between mb-3">
+                  <div>
+                    <div className="text-sm font-semibold text-slate-900">
+                      🎯 创业假设（{selectedChallengeDetail.hypotheses.length} 条）
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      #{selectedChallengeDetail.id} · {fmtDate(selectedChallengeDetail.created_at)}
+                    </div>
+                  </div>
+                  <span className="text-[11px] text-slate-500">
+                    点击活跃假设 → 进入假设审查
+                  </span>
+                </div>
+                <div className="space-y-2.5">
+                  {selectedChallengeDetail.hypotheses.map((h, i) => {
+                    const isActive =
+                      assessmentChallengeId === selectedChallengeId &&
+                      assessmentHypothesisIdx === i;
+                    return (
+                      <HypothesisCard
+                        key={i}
+                        h={h}
+                        idx={i}
+                        active={isActive}
+                        onSelect={() => {
+                          // Phase B: 桥接 → 切区域④ + 选中对应 Hypothesis
+                          setAssessmentChallengeId(selectedChallengeId!);
+                          setAssessmentHypothesisIdx(i);
+                          setActiveSection("assessment");
+                        }}
+                      />
+                    );
+                  })}
+                </div>
               </div>
             )}
-            {!historyLoading &&
-              history.map((item) => (
-                <div key={item.id} className="border border-slate-200 rounded-lg">
-                  <button
-                    onClick={() =>
-                      selectedHistoryId === item.id
-                        ? setSelectedHistoryId(null)
-                        : openHistoryItem(item.id)
-                    }
-                    className="w-full text-left px-4 py-3 hover:bg-slate-50 flex items-center justify-between gap-3"
-                  >
-                    <div className="text-sm">
-                      <span className="text-slate-900 font-medium">
-                        #{item.id} · {fmtDate(item.created_at)}
-                      </span>
-                      <span className="text-slate-500 ml-2">
-                        模型 {item.model_name}
-                      </span>
-                      {item.status === "failed" && item.error_message && (
-                        <span className="ml-2 text-red-600 text-xs">
-                          · {item.error_message}
-                        </span>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <span
-                        className={`text-[11px] px-2 py-0.5 rounded-full font-medium ${
-                          item.status === "succeeded"
-                            ? "bg-green-100 text-green-700"
-                            : "bg-red-100 text-red-700"
-                        }`}
+
+            {/* EvidenceSection — 受控组件，Challenge 上下文由父组件统一持有 */}
+            <EvidenceSection
+              projectId={project.id}
+              selectedChallengeId={selectedChallengeId}
+              onChallengeChange={(id) => setSelectedChallengeId(id)}
+              onEvidencesChanged={refreshEvidences}
+            />
+          </>
+        )}
+      </section>
+
+      {/* 区域 ④ 假设审查 — 独立 Challenge + Hypothesis 双层选择 */}
+      <section hidden={activeSection !== "assessment"} className="space-y-6">
+        {/* Phase A：区域④ 双层选择器 */}
+        <div className="rounded-xl border border-indigo-200 bg-indigo-50/40 p-5">
+          <div className="text-xs text-indigo-700 font-medium uppercase tracking-wide mb-3">
+            🎯 审查目标选择
+          </div>
+
+          {/* Challenge 下拉 */}
+          <div className="mb-4">
+            <label className="block text-xs font-semibold text-slate-700 mb-1">
+              当前挑战记录
+            </label>
+            {succeededChallenges.length === 0 ? (
+              <div className="text-xs text-slate-500 italic">
+                还没有成功的 AI 质询记录
+              </div>
+            ) : (
+              <select
+                value={assessmentChallengeId ?? ""}
+                onChange={(e) => {
+                  const id = e.target.value === "" ? null : Number(e.target.value);
+                  setAssessmentChallengeId(id);
+                }}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              >
+                {succeededChallenges.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    #{c.id} · {fmtDate(c.created_at)} · {c.hypotheses_count}H/
+                    {c.questions_count}Q
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+
+          {/* Hypothesis 卡片列表（当前 Challenge 的 hypotheses） */}
+          {assessmentChallengeDetail && (
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                选择要审查的假设（点击切换）
+              </label>
+              <div className="space-y-2">
+                {assessmentChallengeDetail.hypotheses.map((h, i) => {
+                  const isWithdrawn = h.status === "withdrawn";
+                  const isActive = assessmentHypothesisIdx === i;
+                  if (isWithdrawn) {
+                    // withdrawn：外层 div 容器（非 button），内部两个独立按钮互不阻断
+                    return (
+                      <div
+                        key={i}
+                        className="w-full rounded-lg border border-slate-200 bg-slate-50 p-3 text-sm"
                       >
-                        {item.status === "succeeded"
-                          ? `成功 · ${item.hypotheses_count}H/${item.questions_count}Q`
-                          : "失败"}
-                      </span>
-                    </div>
-                  </button>
-                  {selectedHistoryId === item.id && (
-                    <div className="border-t border-slate-200 px-4 py-3">
-                      {selectedHistoryLoading && (
-                        <div className="text-sm text-slate-500">加载中…</div>
-                      )}
-                      {!selectedHistoryLoading && selectedHistory && (
-                        <ChallengeResultBlock result={selectedHistory} />
-                      )}
-                    </div>
-                  )}
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="font-semibold text-slate-500">
+                            H{i + 1}. {h.content}
+                            <span className="ml-2 text-[11px] px-1.5 py-0.5 rounded bg-slate-200 text-slate-500 font-normal">
+                              已撤回
+                            </span>
+                          </div>
+                        </div>
+                        <div className="mt-2 flex items-center justify-between gap-2">
+                          <span className="text-[11px] text-slate-400">
+                            🚫 不可审查 · 不可修改
+                          </span>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              setWithdrawnHistoryChallengeId(
+                                assessmentChallengeId!,
+                              );
+                              setWithdrawnHistoryIdx(i);
+                              setShowWithdrawnHistory(true);
+                              setWithdrawnHistoryLoading(true);
+                              setWithdrawnHistoryList([]);
+                              setWithdrawnArchiveId(null);
+                              setWithdrawnArchiveContent(null);
+                              setWithdrawnArchiveExistsMap({});
+                              setWithdrawnArchiveProbeErr({});
+                              try {
+                                const list: unknown[] = await api.getAssessmentHistory(
+                                  assessmentChallengeId!,
+                                  i,
+                                );
+                                setWithdrawnHistoryList(list);
+                                // 并行探测 archive_snapshot 存在性
+                                const uniqueIds = Array.from(
+                                  new Set(
+                                    list.map((h: any) => h.assessment_id).filter(Boolean),
+                                  ),
+                                ) as number[];
+                                const existsMap: Record<number, boolean> = {};
+                                const errMap: Record<number, string> = {};
+                                await Promise.all(
+                                  uniqueIds.map(async (aid) => {
+                                    try {
+                                      const data: any = await api.getAssessmentByID(
+                                        assessmentChallengeId!,
+                                        i,
+                                        aid,
+                                      );
+                                      const snap = data?.archive_snapshot;
+                                      existsMap[aid] = !!snap && typeof snap === "string";
+                                    } catch (e: any) {
+                                      if ((e?.status ?? 0) === 404) {
+                                        existsMap[aid] = false;
+                                      } else {
+                                        errMap[aid] = "归档探测加载失败";
+                                      }
+                                    }
+                                  }),
+                                );
+                                setWithdrawnArchiveExistsMap(existsMap);
+                                setWithdrawnArchiveProbeErr(errMap);
+                              } catch {
+                                setWithdrawnHistoryList([]);
+                              } finally {
+                                setWithdrawnHistoryLoading(false);
+                              }
+                            }}
+                            className="text-[11px] text-indigo-600 hover:text-indigo-700 hover:bg-indigo-50 rounded px-2 py-1 font-medium"
+                          >
+                            📜 查看历史
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  }
+                  return (
+                    <button
+                      key={i}
+                      type="button"
+                      onClick={() => setAssessmentHypothesisIdx(i)}
+                      className={`w-full text-left rounded-lg border bg-white p-3 text-sm transition-all ${
+                        isActive
+                          ? "border-indigo-400 ring-2 ring-indigo-200 shadow-sm"
+                          : "border-slate-200 hover:border-indigo-300 hover:shadow-sm"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="font-semibold text-slate-900">
+                          H{i + 1}. {h.content}
+                        </div>
+                        {isActive && (
+                          <span className="text-[11px] px-2 py-0.5 rounded-full bg-indigo-500 text-white font-medium">
+                            当前
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* 当前审查对象信息区 —— Challenge + 假设；withdrawn 仍可查看 */}
+        {assessmentChallengeDetail && assessmentHypothesisIdx !== null && (() => {
+          const h = assessmentChallengeDetail.hypotheses[assessmentHypothesisIdx];
+          if (!h) return null;
+          const isWithdrawn = h.status === "withdrawn";
+          return (
+            <div
+              className={`rounded-xl border p-4 ${
+                isWithdrawn
+                  ? "border-slate-200 bg-slate-50"
+                  : "border-indigo-200 bg-indigo-50/40"
+              }`}
+            >
+              <div className="text-[11px] font-medium uppercase tracking-wide text-slate-400 mb-2">
+                📌 当前审查对象
+              </div>
+              <div className="flex items-start justify-between gap-3 flex-wrap">
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="text-xs text-slate-500">
+                    质询 #{assessmentChallengeDetail.id} ·{" "}
+                    {fmtDate(assessmentChallengeDetail.created_at)} ·{" "}
+                    {assessmentChallengeDetail.hypotheses.length} 条假设
+                  </div>
+                  <div className="text-sm font-semibold text-slate-900">
+                    H{assessmentHypothesisIdx + 1}. {h.content}
+                  </div>
                 </div>
-              ))}
+                <span
+                  className={`text-[11px] px-2 py-1 rounded-full font-medium shrink-0 ${
+                    isWithdrawn
+                      ? "bg-slate-200 text-slate-500"
+                      : "bg-emerald-100 text-emerald-700"
+                  }`}
+                >
+                  {isWithdrawn ? "🚫 已撤回" : "✅ 有效"}
+                </span>
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* HypothesisAssessmentPanel — 使用区域④独立的 Challenge + Hypothesis */}
+        {succeededChallenges.length > 0 &&
+          assessmentChallengeId !== null &&
+          assessmentChallengeDetail &&
+          assessmentHypothesisIdx !== null && (
+            <HypothesisAssessmentPanel
+              challengeId={assessmentChallengeId}
+              hypotheses={assessmentChallengeDetail.hypotheses}
+              activeHypothesisIdx={assessmentHypothesisIdx}
+              refreshTick={assessmentRefreshTick}
+              onRefresh={() => setAssessmentRefreshTick((t) => t + 1)}
+            />
+          )}
+
+        {/* 空态 */}
+        {(succeededChallenges.length === 0 || assessmentChallengeId === null) && (
+          <div className="rounded-xl border border-dashed border-slate-300 bg-white p-8 text-center">
+            <div className="text-3xl mb-2">🎯</div>
+            <div className="text-sm font-semibold text-slate-700 mb-1">
+              {succeededChallenges.length === 0
+                ? "请先完成 AI 反向质询"
+                : "请选择要审查的挑战记录和假设"}
+            </div>
+            <div className="text-xs text-slate-500">
+              {succeededChallenges.length === 0
+                ? "切到「AI 反向质询」Tab 启动后即可开始审查。"
+                : "在上方选择挑战记录和假设卡片开始审查。"}
+            </div>
           </div>
         )}
-      </div>
+      </section>
 
+      {/* Phase 3：withdrawn Hypothesis 只读历史 Modal */}
+      {showWithdrawnHistory && (
+        <div
+          className="fixed inset-0 bg-slate-900/40 flex items-center justify-center p-4 z-50"
+          onClick={() => setShowWithdrawnHistory(false)}
+        >
+          <div
+            className="bg-white rounded-xl shadow-xl border border-slate-200 max-w-2xl w-full max-h-[85vh] overflow-hidden flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Modal 头部 */}
+            <div className="px-5 py-4 border-b border-slate-200 bg-slate-50 flex items-center justify-between">
+              <div>
+                <div className="text-xs font-medium uppercase tracking-wide text-slate-500">
+                  📜 已撤回假设 · 历史查看（只读）
+                </div>
+                {withdrawnHistoryChallengeId !== null &&
+                  withdrawnHistoryIdx !== null &&
+                  assessmentChallengeDetail &&
+                  (() => {
+                    const h =
+                      assessmentChallengeDetail.hypotheses[withdrawnHistoryIdx];
+                    return h ? (
+                      <div className="text-sm font-semibold text-slate-800 mt-1">
+                        质询 #{withdrawnHistoryChallengeId} · H
+                        {withdrawnHistoryIdx + 1}. {h.content}
+                      </div>
+                    ) : null;
+                  })()}
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowWithdrawnHistory(false)}
+                className="text-slate-400 hover:text-slate-700 text-xl leading-none px-2"
+              >
+                ×
+              </button>
+            </div>
+
+            {/* Modal 内容区：History 列表 */}
+            <div className="flex-1 overflow-y-auto px-5 py-4 space-y-2">
+              {withdrawnHistoryLoading && (
+                <div className="text-sm text-slate-500 text-center py-8">
+                  加载历史中…
+                </div>
+              )}
+              {!withdrawnHistoryLoading && withdrawnHistoryList.length === 0 && (
+                <div className="text-sm text-slate-400 text-center py-8">
+                  暂无审查历史记录
+                </div>
+              )}
+              {!withdrawnHistoryLoading &&
+                withdrawnHistoryList.map((h: any) => {
+                  const isTextRevision = h.action === "text_revision";
+                  const isReJudged = h.action === "re_judged";
+                  const actionBadge = isTextRevision
+                    ? "bg-slate-100 text-slate-600"
+                    : isReJudged
+                    ? "bg-purple-100 text-purple-700"
+                    : "bg-blue-100 text-blue-700";
+                  const archiveLabel = isTextRevision
+                    ? withdrawnArchiveId === h.assessment_id
+                      ? "收起"
+                      : "📦 查看原正式版本归档"
+                    : isReJudged
+                    ? withdrawnArchiveId === h.assessment_id
+                      ? "收起"
+                      : "📦 查看本次重新审查归档"
+                    : withdrawnArchiveId === h.assessment_id
+                    ? "收起"
+                    : "📦 查看本次正式审查归档";
+                  const hasProbeErr = !!withdrawnArchiveProbeErr[h.assessment_id];
+                  const showBtn = withdrawnArchiveExistsMap[h.assessment_id] === true;
+                  return (
+                    <div
+                      key={h.id}
+                      className="bg-white rounded-lg border border-slate-200 px-3 py-2"
+                    >
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-2 text-xs">
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${actionBadge}`}
+                          >
+                            {isTextRevision
+                              ? "文字修订"
+                              : isReJudged
+                              ? "重新审查"
+                              : "首次审查"}
+                          </span>
+                          <span className="text-slate-400">
+                            {h.created_at?.slice(0, 19).replace("T", " ")}
+                          </span>
+                        </div>
+                        {/* 归档入口：探测确认存在才显示；加载失败显示错误 */}
+                        {hasProbeErr ? (
+                          <span className="text-[10px] text-red-500">
+                            {withdrawnArchiveProbeErr[h.assessment_id]}
+                          </span>
+                        ) : showBtn ? (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              if (withdrawnArchiveId === h.assessment_id) {
+                                setWithdrawnArchiveId(null);
+                                setWithdrawnArchiveContent(null);
+                                return;
+                              }
+                              setWithdrawnArchiveId(h.assessment_id);
+                              setWithdrawnArchiveLoading(true);
+                              try {
+                                const data: any = await api.getAssessmentByID(
+                                  withdrawnHistoryChallengeId!,
+                                  withdrawnHistoryIdx!,
+                                  h.assessment_id,
+                                );
+                                setWithdrawnArchiveContent(
+                                  data?.archive_snapshot || null,
+                                );
+                              } catch {
+                                setWithdrawnArchiveContent(null);
+                              } finally {
+                                setWithdrawnArchiveLoading(false);
+                              }
+                            }}
+                            className="text-[10px] text-indigo-600 hover:text-indigo-700 font-medium"
+                          >
+                            {archiveLabel}
+                          </button>
+                        ) : null}
+                      </div>
+                      {/* 变更摘要 */}
+                      {!isTextRevision && h.new_conclusion && (
+                        <div className="text-[11px] text-slate-500 mt-1">
+                          {h.previous_conclusion && (
+                            <>
+                              <span className="line-through text-slate-400">
+                                {h.previous_conclusion}
+                              </span>
+                              {" → "}
+                            </>
+                          )}
+                          <span className="font-medium text-slate-700">
+                            {h.new_conclusion}
+                          </span>
+                          <span className="text-slate-400 ml-2">
+                            · 本次提交形成新归档
+                          </span>
+                        </div>
+                      )}
+                      {isTextRevision && (
+                        <div className="mt-1 space-y-1">
+                          <div className="text-[10px] text-slate-500">
+                            📝 仅修订结论理由；修订不生成新归档，下方查看的是修订前的原正式版本快照
+                          </div>
+                          {h.text_diff && (
+                            <pre className="text-[10px] text-slate-600 whitespace-pre-wrap bg-slate-50 rounded p-2 border border-slate-200">
+                              {h.text_diff}
+                            </pre>
+                          )}
+                        </div>
+                      )}
+                      {/* Archive 展开 —— 结构化展示 */}
+                      {withdrawnArchiveId === h.assessment_id && (() => {
+                        if (withdrawnArchiveLoading) {
+                          return (
+                            <div className="mt-2 rounded border border-indigo-200 bg-indigo-50 p-3">
+                              <div className="text-[11px] text-slate-400 text-center py-2">
+                                加载归档中…
+                              </div>
+                            </div>
+                          );
+                        }
+                        if (!withdrawnArchiveContent) {
+                          return (
+                            <div className="mt-2 rounded border border-red-200 bg-red-50 p-3">
+                              <div className="text-[11px] text-red-500 text-center py-2">
+                                归档加载失败或不可用
+                              </div>
+                            </div>
+                          );
+                        }
+                        let parsed: any = null;
+                        try {
+                          parsed = JSON.parse(withdrawnArchiveContent);
+                        } catch {
+                          parsed = null;
+                        }
+                        return (
+                          <div className="mt-2">
+                            <ArchiveViewer
+                              snapshot={parsed}
+                              actionType={h.action}
+                              challengeLabel={
+                                withdrawnHistoryChallengeId !== null
+                                  ? `质询 #${withdrawnHistoryChallengeId}`
+                                  : undefined
+                              }
+                              hypothesisIndex={withdrawnHistoryIdx ?? undefined}
+                            />
+                          </div>
+                        );
+                      })()}
+                    </div>
+                  );
+                })}
+            </div>
+
+            {/* Modal 底部提示 */}
+            <div className="px-5 py-3 border-t border-slate-200 bg-slate-50 text-center">
+              <span className="text-[11px] text-slate-400">
+                🔒 只读历史查看 · 撤回假设不可新建或修改审查
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 删除确认 Modal（保持不变） */}
       {delErr && (
         <div className="rounded-lg bg-red-50 border border-red-200 text-red-700 px-4 py-3 text-sm">
           {delErr}

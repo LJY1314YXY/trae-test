@@ -9,17 +9,37 @@
 
 import type {
   ApiError,
+  ChallengeAIDiagnosisOutput,
+  ChallengeEvaluationSummary,
   ChallengeListItem,
   ChallengeResponse,
   EvidenceCreate,
   EvidenceListItem,
   EvidenceResponse,
   EvidenceUpdate,
+  HypothesisLifecycleHistoryItem,
   ProjectCreatePayload,
   ProjectListItem,
   ProjectResponse,
   ProjectUpdatePayload,
 } from "../types/project";
+import type {
+  EvaluationCreate,
+  EvaluationEdit,
+  EvaluationHistoryItem,
+  EvaluationListItem,
+  EvaluationResponse,
+} from "../types/evaluation";
+import type {
+  AssessmentCreatePayload,
+  AssessmentDraftOutput,
+  AssessmentReJudgedPayload,
+  AssessmentTextRevisionPayload,
+} from "../types/assessment";
+
+// 供消费方使用：ApiError 在 throw 时是一个字面量对象，不是 class，
+// 所以用类型判断 (e as ApiError).message 而不是 instanceof。
+export type { ApiError };
 
 const API_BASE = import.meta.env.VITE_API_BASE ?? "";
 
@@ -115,6 +135,26 @@ export const api = {
     });
   },
 
+  // ---- S3 Phase A：Challenge 级正式 Evaluation 汇总 ----
+  getChallengeEvaluationSummary(
+    challengeId: number,
+  ): Promise<ChallengeEvaluationSummary> {
+    return _request<ChallengeEvaluationSummary>(
+      `/api/challenges/${challengeId}/evaluation-summary`,
+      { method: "GET" },
+    );
+  },
+
+  // ---- S3 Phase B：Challenge 级 AI 辅助诊断 ----
+  getChallengeAIDiagnosis(
+    challengeId: number,
+  ): Promise<ChallengeAIDiagnosisOutput> {
+    return _request<ChallengeAIDiagnosisOutput>(
+      `/api/challenges/${challengeId}/ai-diagnosis`,
+      { method: "GET" },
+    );
+  },
+
   // ---- 阶段 3.0 Evidence ----
   createEvidence(data: EvidenceCreate): Promise<EvidenceResponse> {
     return _request<EvidenceResponse>("/api/evidences", {
@@ -141,5 +181,226 @@ export const api = {
   },
   deleteEvidence(evidenceId: number): Promise<{ status: string; message: string }> {
     return _request(`/api/evidences/${evidenceId}`, { method: "DELETE" });
+  },
+
+  // ---- EvidenceEvaluation（S1 新增） ----
+
+  createEvaluation(data: EvaluationCreate): Promise<EvaluationResponse> {
+    return _request<EvaluationResponse>("/api/evaluations", {
+      method: "POST",
+      body: JSON.stringify(data),
+    });
+  },
+
+  triggerAiEvaluation(data: EvaluationCreate): Promise<EvaluationResponse> {
+    return _request<EvaluationResponse>("/api/evaluations/ai-trigger", {
+      method: "POST",
+      body: JSON.stringify(data),
+    });
+  },
+
+  listEvaluationsByEvidence(evidenceId: number): Promise<EvaluationListItem[]> {
+    return _request<EvaluationListItem[]>(
+      `/api/evaluations?evidence_id=${evidenceId}`,
+      { method: "GET" },
+    );
+  },
+
+  getEvaluation(id: number): Promise<EvaluationResponse> {
+    return _request<EvaluationResponse>(`/api/evaluations/${id}`, {
+      method: "GET",
+    });
+  },
+
+  getEvaluationHistory(id: number): Promise<EvaluationHistoryItem[]> {
+    return _request<EvaluationHistoryItem[]>(
+      `/api/evaluations/${id}/history`,
+      { method: "GET" },
+    );
+  },
+
+  confirmEvaluation(id: number): Promise<EvaluationResponse> {
+    return _request<EvaluationResponse>(
+      `/api/evaluations/${id}/user-confirm`,
+      { method: "POST" },
+    );
+  },
+
+  editEvaluation(
+    id: number,
+    data: EvaluationEdit,
+  ): Promise<EvaluationResponse> {
+    return _request<EvaluationResponse>(`/api/evaluations/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(data),
+    });
+  },
+
+  withdrawEvaluation(id: number): Promise<EvaluationResponse> {
+    return _request<EvaluationResponse>(
+      `/api/evaluations/${id}/withdraw`,
+      { method: "POST" },
+    );
+  },
+
+  reactivateEvaluation(id: number): Promise<EvaluationResponse> {
+    return _request<EvaluationResponse>(
+      `/api/evaluations/${id}/reactivate`,
+      { method: "POST" },
+    );
+  },
+
+  rejectAiEvaluation(id: number): Promise<EvaluationResponse> {
+    return _request<EvaluationResponse>(
+      `/api/evaluations/${id}/reject-ai`,
+      { method: "POST" },
+    );
+  },
+
+  // --- S2：Hypothesis 生命周期 ---
+
+  withdrawHypothesis(
+    challengeId: number,
+    hypothesisIdx: number,
+    reason?: string | null,
+  ): Promise<ChallengeResponse> {
+    return _request<ChallengeResponse>(
+      `/api/challenges/${challengeId}/hypotheses/${hypothesisIdx}/withdraw`,
+      {
+        method: "POST",
+        body: reason !== undefined && reason !== null
+          ? JSON.stringify({ withdrawn_reason: reason })
+          : undefined,
+      },
+    );
+  },
+
+  reactivateHypothesis(
+    challengeId: number,
+    hypothesisIdx: number,
+  ): Promise<ChallengeResponse> {
+    return _request<ChallengeResponse>(
+      `/api/challenges/${challengeId}/hypotheses/${hypothesisIdx}/reactivate`,
+      { method: "POST" },
+    );
+  },
+
+  getHypothesisLifecycleHistory(
+    challengeId: number,
+    hypothesisIdx?: number,
+  ): Promise<HypothesisLifecycleHistoryItem[]> {
+    const qs = hypothesisIdx !== undefined
+      ? `?hypothesis_idx=${hypothesisIdx}`
+      : "";
+    return _request<HypothesisLifecycleHistoryItem[]>(
+      `/api/challenges/${challengeId}/hypothesis-lifecycle-history${qs}`,
+      { method: "GET" },
+    );
+  },
+
+  // ---- S4 AI 审查草案 V1 ----
+
+  /** 生成某个 Hypothesis 的 AI 审查草案（不持久化） */
+  getAssessmentAIDraft(
+    challengeId: number,
+    hypothesisIdx: number,
+  ): Promise<AssessmentDraftOutput> {
+    return _request<AssessmentDraftOutput>(
+      `/api/challenges/${challengeId}/hypotheses/${hypothesisIdx}/assessments/draft`,
+      { method: "POST" },
+    );
+  },
+
+  /** 首次提交 Assessment（支持 manual 和 ai_draft 两种 submission_mode） */
+  createAssessment(
+    challengeId: number,
+    hypothesisIdx: number,
+    payload: AssessmentCreatePayload,
+  ): Promise<unknown> {
+    return _request(
+      `/api/challenges/${challengeId}/hypotheses/${hypothesisIdx}/assessments`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  /** 重新审查（re-judge，形成新版本） */
+  reJudgedAssessment(
+    challengeId: number,
+    hypothesisIdx: number,
+    payload: AssessmentReJudgedPayload,
+  ): Promise<unknown> {
+    return _request(
+      `/api/challenges/${challengeId}/hypotheses/${hypothesisIdx}/assessments/re-judge`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  /** 纯文字修订（P7.1 / P7.7）。
+   * 只改 conclusion_reasoning；basis_status_detail 不发送（即使后端允许可选）。
+   * Stale → 403；withdrawn → 403；无 Assessment → 404；内容相同 → 400。
+   */
+  textRevisionAssessment(
+    challengeId: number,
+    hypothesisIdx: number,
+    payload: AssessmentTextRevisionPayload,
+  ): Promise<unknown> {
+    return _request(
+      `/api/challenges/${challengeId}/hypotheses/${hypothesisIdx}/assessments/text-revision`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  /** 获取当前 Hypothesis 的正式 Assessment（如果存在） */
+  getCurrentAssessment(
+    challengeId: number,
+    hypothesisIdx: number,
+  ): Promise<unknown> {
+    return _request(
+      `/api/challenges/${challengeId}/hypotheses/${hypothesisIdx}/assessments/current`,
+      { method: "GET" },
+    );
+  },
+
+  /** 读取当前 Scope 明细（只读展示 —— formal_evidences + background_evidences） */
+  getAssessmentScope(
+    challengeId: number,
+    hypothesisIdx: number,
+  ): Promise<unknown> {
+    return _request(
+      `/api/challenges/${challengeId}/hypotheses/${hypothesisIdx}/assessments/scope`,
+      { method: "GET" },
+    );
+  },
+
+  /** 读取当前 Hypothesis 的审查历史（create / re_judged / text_revision） */
+  getAssessmentHistory(
+    challengeId: number,
+    hypothesisIdx: number,
+  ): Promise<unknown[]> {
+    return _request(
+      `/api/challenges/${challengeId}/hypotheses/${hypothesisIdx}/assessments/history`,
+      { method: "GET" },
+    );
+  },
+
+  /** 按 assessment_id 精确读取历史版本（含 archive_snapshot） */
+  getAssessmentByID(
+    challengeId: number,
+    hypothesisIdx: number,
+    assessmentId: number,
+  ): Promise<unknown> {
+    return _request(
+      `/api/challenges/${challengeId}/hypotheses/${hypothesisIdx}/assessments/${assessmentId}`,
+      { method: "GET" },
+    );
   },
 };

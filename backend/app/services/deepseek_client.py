@@ -545,7 +545,7 @@ class DeepSeekClient:
         **不写入 DB** —— 由调用方（Step 2.2 CRUD）决定如何持久化。
         """
         messages = _build_evaluation_prompt(input_data)
-        body = self._chat(messages, max_tokens=800)
+        body = self._chat(messages, max_tokens=800, thinking_disabled=True)
 
         # --- Step A: choices ---
         try:
